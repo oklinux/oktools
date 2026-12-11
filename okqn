@@ -1,0 +1,172 @@
+#!/bin/bash -e
+### BEGIN INIT INFO
+# Provides:          okautorun
+# Required-Start:    $remote_fs $syslog
+# Required-Stop:     $remote_fs $syslog
+# Default-Start:     2 3 4 5
+# Default-Stop:      1
+# Short-Description: OKRun
+# Description:       Auto Start Run Server By sjchenkan
+### END INIT INFO
+export PATH=/bin:/sbin:$PATH
+
+ 
+export PATH
+ [ $(id -u) != "0" ] && sudo bash" $0" "$@" &&  exit
+ [ $(id -u) != "0" ] && exit
+
+dir=
+
+if [ -z "$dir" ];then
+for c in ../qnconf/qn-*.conf qn-*.conf ;do
+if [ -f "$c" ];then
+. "$c"
+sed -e "/^dir=/r $c" "$0" >"/bin/okqn-$name"
+sed -i "s/OKRun/$name-AutoStart/" "/bin/okqn-$name"
+sed -i "s/okauto/$name/" "/bin/okqn-$name"
+chmod 777 "/bin/okqn-$name"
+bash "/bin/okqn-$name" setup;fi
+done
+exit;fi
+
+
+
+mlym() {
+cd "$dir"
+du|while read d1 d2 ;do
+cat <<homehtml>$d2/index.html
+<html>
+<meta charset="utf-8">
+<meta http-equiv="X-UA-Compatible" content="IE=edge">
+<title>$title </title>
+<h1>$title </h1>
+<hr>
+<p><a href="../">..</a></p>
+homehtml
+ls "$d2" -lh|while read f1 f2 f3 f4 f5 f6 f7 f8 f9;do
+if [ ! -z "$f9" ];then
+h="$(ls $d2 -lh|sed -n "/$7.*$8.$f9$/p")"
+echo "<p><a href='$f9' >$h</a></p>">>$d2/index.html
+fi;done
+echo "'<HR>">>$d2/index.html
+done
+}
+
+
+yz() {
+case "$1" in
+.qnloook.list) ;;
+*)
+sed -i 's/\//-/g' ".qnlook.list"
+l=$(echo "$1"|sed -e 's/\//-/g')
+lo=$(sed -n "/^$l/p" ".qnlook.list")
+[ -z "$lo"  ]&&echo "$l">>".qnlook.list"
+[ ! -z "$lo" ] &&echo 1 ;;
+esac
+}
+
+sc() {
+[ ! -f "$dirt/.qn-$name.look" ]&& qnxz
+[ -d  "$dir/lroappps" ] &&cd "$dir"/lroapps &&\
+mkdir -p /tmp/http-$name/lroapps
+[ -d app-amd64 ]&&cp -rf app-* mips-* /tmp/http-$name/lroapps
+mkdir -p /tmp/http-$name
+mlym
+
+qshell qupload2 --src-dir /tmp/http-$name --bucket "$name" --rescan-local >/tmp/"$name"-qiniu.log
+qshell qupload2 --src-dir /tmp/http-$name --bucket "$name" --rescan-local --overwrite >>/tmp/"$name"-qiniu.log
+
+qshell qupload2 --src-dir "$dir" --bucket "$name" --rescan-local >>/tmp/"$name"-qiniu.log
+
+sleep 30
+
+qshell listbucket "$name" -o /tmp/$name-files.list
+
+cd "$dir"
+
+qnxz
+
+cat /tmp/$name-files.list|while read la lb lc ld le ;do
+case "$la" in
+*.iso|*.rpm|*.tgz|*.deb)
+[ -f "$la" ]&&qshell chtype "$name" "$la" 1 ;;
+esac
+done
+[ $(date +%H) == "03" ]&&qnsc
+}
+
+qnsc() {
+qshell listbucket "$name" -o /tmp/$name-files.list
+cat /tmp/$name-files.list|while read la lb lc ld le ;do
+case "$la" in
+_log/*)qshell delete "$name" "$la" &;;
+*)[ -f "$dir/.qnlook.list" ]&&\
+[ -d $(dirname "$dir/$la") ]&&\
+[ ! -f "$dir/$la" ]&&qshell delete "$name" "$la" &;;
+esac
+done
+}
+
+qnxz() {
+if [ ! -f /dev/shm/$name-qn.look ];then
+echo >/dev/shm/$name-qn.look
+mkdir -p "$dir"/
+cd "$dir"/
+qshell listbucket "$name" -o /tmp/$name-files.list
+cat /tmp/$name-files.list|while read la lb lc ld le ;do
+[ ! -f "$la" ]&& if [ -z $(yz "$la") ];then
+mkdir -p $(dirname $la)
+wget -t999 -T15 "$url/$la" -O "$la.tmp" &&mv "$la.tmp" "$la"
+fi;done
+echo >>"$dir/.qn-$name.look"
+rm /dev/shm/$name-qn.look -rf;fi
+}
+
+runsh()  {
+[ ! -f /tmp/.qnacc.look ]&&rm $HOME/.qshell -rf
+qshell account "$ak" "$sk" "$name" &
+echo >/tmp/.qnacc.look
+while  [ k == k ];do
+sc
+sleep 600
+done
+}
+
+
+mksysd() {
+mkdir -p /etc/init.d
+ cp -rf $0 /etc/init.d/"$name"-autorun
+chmod 777 /etc/init.d/"$name"-autorun
+tee <<srfvtxt>/etc/systemd/system/"$name"-autorun.service
+[Unit]
+Description=OKAutoRun Service
+After=network.target
+
+[Service]
+Type=simple
+RestartSec=5s
+ExecStart=/bin/bash /etc/init.d/$name-autorun startsrv
+ExecReload=/bin/bash /etc/init.d/$name-autorun startsrv
+
+[Install]
+WantedBy=multi-user.target
+srfvtxt
+systemctl enable "$name"-autorun >/dev/null
+systemctl start "$name"-autorun
+}
+
+
+case "$1" in
+start)runsh & ;;
+startsrv)runsh;;
+restart|status|reload|stop) echo OK;;
+html)mlym;exit;;
+down)qnxz ;;
+setup)mksysd;;
+del)qnsc ;;
+*) case "$0" in
+/etc*|*bin/*|okqn-"$name");;
+*)mksysd ;;
+esac ;;
+esac
+

@@ -1,0 +1,28 @@
+# 一条物理隧道下多个本地端口：每个 [port] 段一条转发
+[seed]
+ver=3
+role=client
+uid=example2uidabcde
+iid=example2iidab
+server_pub=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILJTmURKawZw3GQoGRyy3JL/rc5LoTDhoLvoGzzb7gJ8 okrp-example
+fingerprint=SHA256:NMPJMHQ9ZHkMdpUZthGpeF/dZ0ArCu5/7yuVoacnKPs
+issued=1700000000
+sig=REPLACE_ME
+
+[link]
+id=example2iidab
+sshkey=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILJTmURKawZw3GQoGRyy3JL/rc5LoTDhoLvoGzzb7gJ8 okrp-example
+crypto=1
+mux=1
+
+[port]
+name=web
+cport=18080
+upnp=0
+sport=80
+
+[port]
+name=api
+cport=18081
+upnp=0
+sport=8080

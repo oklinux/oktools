@@ -1,0 +1,29 @@
+#!/bin/sh
+# okrp — okrp 0.9.1 的单文件部署封装（纯 POSIX sh，不需要 Python）
+#
+# 全部功能由同目录的 okrpc 单二进制完成：协议、加密、DHT、BT-DHT、TCP STUN、
+# 中继打洞、服务端/客户端转发、HTTP 代理、链路与流，以及守护化与开机自启。
+# 这个脚本只做转发，外加一个 build 动作。
+
+ROOT=${0%/*}
+[ "$ROOT" = "$0" ] && ROOT=.
+BIN=${OKRPC_BIN:-$ROOT/okrpc}
+
+if [ ! -x "$BIN" ]; then
+    echo "okrpc 不存在，先执行：$0 build" >&2
+    exit 1
+fi
+
+case "$1" in
+    build)
+        cd "$ROOT" || exit 1
+        make -B || exit 1
+        echo "已编译 $BIN"
+        exit 0
+        ;;
+    ""|-h|--help|help)
+        exec "$BIN" help
+        ;;
+esac
+
+exec "$BIN" "$@"

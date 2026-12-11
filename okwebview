@@ -1,0 +1,4077 @@
+#!/usr/bin/env python3
+# okwebview: SSH 下使用的轻量交互式网页工具。
+#
+# 四种后端，可自动选择：
+#   qt    QtWebKit（C++ 宿主，源码内嵌本文件，按需编译，无头运行）
+#   pyqt  PyQt5 + QtWebKit（纯 Python，无头运行）
+#   gtk   WebKitGTK（需真实 X 显示：DISPLAY + XAUTHORITY）
+#   http  纯标准库（无 JS、无渲染，只能看 HTML 表单）
+#
+# 默认 --backend auto：qt -> pyqt -> gtk -> http 依次探测，用第一个可用的。
+
+import argparse
+import base64
+import glob
+import hashlib
+import html
+import http.cookiejar
+import os
+import re
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from html.parser import HTMLParser
+
+BACKEND_ORDER = ('qt', 'pyqt', 'gtk', 'http')
+
+
+# =========================================================
+# HTTP 后端（纯标准库，原有能力）
+# =========================================================
+
+class Field:
+    def __init__(self, tag, attrs):
+        self.tag = tag
+        self.attrs = dict(attrs)
+        self.name = self.attrs.get('name', '')
+        self.value = self.attrs.get('value', '')
+        self.text = ''
+
+    @property
+    def type(self):
+        if self.attrs.get('type'):
+            return self.attrs.get('type').lower()
+        if self.tag == 'textarea':
+            return 'textarea'
+        if self.tag == 'select':
+            return 'select'
+        if self.tag == 'button':
+            return 'submit'
+        return 'text'
+
+
+class Form:
+    def __init__(self, attrs):
+        self.attrs = dict(attrs)
+        self.fields = []
+
+    @property
+    def action(self):
+        return self.attrs.get('action', '') or ''
+
+    @property
+    def method(self):
+        return (self.attrs.get('method') or 'GET').upper()
+
+    def named_fields(self):
+        return [f for f in self.fields if f.name]
+
+
+class PageParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.title = ''
+        self.forms = []
+        self.links = []
+        self._in_title = False
+        self._form = None
+        self._field = None
+        self._link = None
+        self._text_parts = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == 'title':
+            self._in_title = True
+        elif tag == 'form':
+            self._form = Form(attrs.items())
+            self.forms.append(self._form)
+        elif self._form is not None and tag in ('input', 'textarea', 'select'):
+            self._field = Field(tag, attrs.items())
+            self._form.fields.append(self._field)
+        elif self._form is not None and tag == 'button':
+            self._field = Field(tag, attrs.items())
+            self._field.attrs.setdefault('type', 'submit')
+            self._form.fields.append(self._field)
+        elif tag == 'a':
+            self._link = {'href': attrs.get('href', ''), 'text': ''}
+            self.links.append(self._link)
+
+    def handle_endtag(self, tag):
+        if tag == 'title':
+            self._in_title = False
+        elif tag == 'form':
+            self._form = None
+        elif tag in ('input', 'textarea', 'select', 'button'):
+            self._field = None
+        elif tag == 'a':
+            self._link = None
+
+    def handle_data(self, data):
+        if self._in_title:
+            self.title += data
+        if self._field is not None:
+            self._field.text += data
+        if self._link is not None:
+            self._link['text'] += data
+        if data.strip():
+            self._text_parts.append(data.strip())
+
+    @property
+    def text(self):
+        return '\n'.join(self._text_parts)
+
+
+class HttpBackend:
+    """纯标准库后端：GET/POST + HTML 表单解析，无 JS。"""
+
+    name = 'http'
+    supports_js = False
+    supports_shot = False
+
+    def __init__(self, cookie_file=None, insecure=False):
+        self.cookie_file = cookie_file or os.path.expanduser('~/.okwebview.cookies')
+        self.cookies = http.cookiejar.LWPCookieJar(self.cookie_file)
+        if os.path.exists(self.cookie_file):
+            try:
+                self.cookies.load(ignore_discard=True, ignore_expires=True)
+            except Exception:
+                pass
+        self.insecure = insecure
+        self.headers = {
+            'User-Agent': ('Mozilla/5.0 (X11; Linux x86_64) okwebview/1.1 '
+                           '(SSH browser)'),
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        }
+        self.basic_auth = None
+        self._url = ''
+        self.status = None
+        self.response_headers = {}
+        self.parser = None
+        self.values = {}
+        self._build_opener()
+
+    def _build_opener(self):
+        handlers = [urllib.request.HTTPCookieProcessor(self.cookies)]
+        if self.insecure:
+            handlers.append(urllib.request.HTTPSHandler(
+                context=ssl._create_unverified_context()))
+        self.opener = urllib.request.build_opener(*handlers)
+
+    def _request(self, url, data=None, method=None):
+        headers = dict(self.headers)
+        if self.basic_auth:
+            token = base64.b64encode(
+                ('%s:%s' % self.basic_auth).encode()).decode()
+            headers['Authorization'] = 'Basic ' + token
+        req = urllib.request.Request(url, data=data, headers=headers,
+                                     method=method)
+        try:
+            resp = self.opener.open(req, timeout=20)
+        except urllib.error.HTTPError as e:
+            resp = e
+        body = resp.read()
+        self._url = resp.geturl()
+        self.status = resp.status
+        self.response_headers = dict(resp.headers.items())
+        charset = resp.headers.get_content_charset() or 'utf-8'
+        try:
+            text = body.decode(charset, errors='replace')
+        except LookupError:
+            text = body.decode('utf-8', errors='replace')
+        self.parser = PageParser()
+        try:
+            self.parser.feed(text)
+        except Exception as e:
+            print('HTML 解析警告: %s' % e)
+        self.cookies.save(ignore_discard=True, ignore_expires=True)
+        print('状态: %s  地址: %s' % (self.status, self._url))
+        print('标题: %s' % (html.unescape(self.parser.title.strip()) or '(无)'))
+        print('表单: %d 个，链接: %d 个' % (len(self.parser.forms),
+                                          len(self.parser.links)))
+
+    def open(self, url):
+        if '://' not in url:
+            url = 'http://' + url
+        self._request(url)
+        return self.title()
+
+    def title(self):
+        return html.unescape(self.parser.title.strip()) if self.parser else ''
+
+    def url(self):
+        return self._url
+
+    def text(self):
+        return self.parser.text if self.parser else ''
+
+    def html(self):
+        return ''
+
+    def js(self, script):
+        raise RuntimeError('http 后端不执行 JavaScript，请用 qt / pyqt / gtk')
+
+    def shot(self, path):
+        raise RuntimeError('http 后端不支持截图')
+
+    def wait(self, ms):
+        import time
+        time.sleep(max(0, int(ms)) / 1000.0)
+        return int(ms)
+
+    def absolute(self, maybe_url):
+        if not maybe_url:
+            return self._url
+        return urllib.parse.urljoin(self._url, maybe_url)
+
+    def forms(self):
+        out = []
+        for i, f in enumerate(self.parser.forms if self.parser else []):
+            out.append({
+                'index': i,
+                'method': f.method,
+                'action': self.absolute(f.action),
+                'fields': [{'name': fl.name, 'type': fl.type, 'value': fl.value}
+                           for fl in f.named_fields()],
+            })
+        return out
+
+    def links(self):
+        return [{'text': ' '.join(l['text'].split()),
+                 'href': self.absolute(l['href'])}
+                for l in (self.parser.links if self.parser else [])]
+
+    def set_value(self, name, value):
+        self.values[name] = value
+        print('已设置 %s = %s' % (name, value))
+
+    def submit(self, form_index=0, button_name=None):
+        index = int(form_index)
+        forms = self.parser.forms if self.parser else []
+        if not forms:
+            raise RuntimeError('当前页面没有表单')
+        form = forms[index]
+        data = {}
+        for field in form.named_fields():
+            ftype = field.type
+            if ftype in ('submit', 'reset', 'button', 'image'):
+                continue
+            if ftype in ('checkbox', 'radio') and not field.attrs.get('checked'):
+                continue
+            data[field.name] = field.value
+        data.update(self.values)
+        if button_name:
+            data[button_name] = ''
+        target = self.absolute(form.action)
+        if form.method == 'POST':
+            self._request(target, data=urllib.parse.urlencode(data).encode(),
+                          method='POST')
+        else:
+            sep = '&' if '?' in target else '?'
+            self._request(target + sep + urllib.parse.urlencode(data))
+
+    def post(self, pairs):
+        data = {}
+        for pair in pairs:
+            if '=' not in pair:
+                print('参数格式应为 key=value')
+                return
+            k, v = pair.split('=', 1)
+            data[k] = v
+        self._request(self._url,
+                      data=urllib.parse.urlencode(data).encode(), method='POST')
+
+    def cookies_list(self):
+        return ['%s=%s domain=%s' % (c.name, c.value, c.domain)
+                for c in self.cookies]
+
+    def close(self):
+        pass
+
+
+# =========================================================
+# QtWebKit C++ 宿主（内嵌源码，按需编译）
+# =========================================================
+
+QT_CPP_SOURCE = r'''
+#include <QApplication>
+#include <QEventLoop>
+#include <QJsonDocument>
+#include <QPixmap>
+#include <QTextStream>
+#include <QTimer>
+#include <QUrl>
+#include <QVariant>
+#include <QWebFrame>
+#include <QWebPage>
+#include <QWebView>
+#include <iostream>
+
+static QString esc(QString s)
+{
+    s.replace("\\", "\\\\");
+    s.replace("\r", "\\r");
+    s.replace("\n", "\\n");
+    return s;
+}
+
+static void reply(const QString &tag, const QString &payload)
+{
+    QTextStream out(stdout);
+    out << tag << " " << esc(payload) << "\n";
+    out.flush();
+}
+
+int main(int argc, char *argv[])
+{
+    QApplication app(argc, argv);
+
+    QWebView view;
+    view.resize(1280, 800);
+    view.show();
+
+    QTextStream in(stdin);
+
+    while (!in.atEnd()) {
+        QString line = in.readLine();
+        if (line.isEmpty())
+            continue;
+
+        QString cmd = line.section(' ', 0, 0).trimmed();
+        QString arg = line.mid(cmd.length()).trimmed();
+
+        if (cmd == "quit") {
+            reply("OK", "bye");
+            break;
+        }
+
+        if (cmd == "load") {
+            bool done = false, okLoad = false;
+            QEventLoop loop;
+            QObject::connect(&view,
+                             static_cast<void (QWebView::*)(bool)>(&QWebView::loadFinished),
+                             [&](bool ok) { done = true; okLoad = ok; loop.quit(); });
+            view.load(QUrl(arg));
+            QTimer::singleShot(30000, &loop, &QEventLoop::quit);
+            loop.exec();
+            if (!done)
+                reply("ERR", "load timeout");
+            else if (!okLoad)
+                reply("ERR", "load failed");
+            else
+                reply("OK", view.title());
+            continue;
+        }
+
+        if (cmd == "js") {
+            QVariant r = view.page()->mainFrame()->evaluateJavaScript(arg);
+            if (!r.isValid() || r.isNull())
+                reply("OK", "null");
+            else if (r.type() == QVariant::Map || r.type() == QVariant::List)
+                reply("OK", QJsonDocument::fromVariant(r).toJson(QJsonDocument::Compact));
+            else
+                reply("OK", r.toString());
+            continue;
+        }
+
+        if (cmd == "html") {
+            reply("OK", view.page()->mainFrame()->toHtml());
+            continue;
+        }
+
+        if (cmd == "text") {
+            reply("OK", view.page()->mainFrame()
+                               ->evaluateJavaScript("document.body.innerText").toString());
+            continue;
+        }
+
+        if (cmd == "title") {
+            reply("OK", view.title());
+            continue;
+        }
+
+        if (cmd == "url") {
+            reply("OK", view.url().toString());
+            continue;
+        }
+
+        if (cmd == "resize") {
+            QStringList p = arg.split(' ', QString::SkipEmptyParts);
+            if (p.size() < 2) {
+                reply("ERR", "resize need w h");
+            } else {
+                view.resize(p[0].toInt(), p[1].toInt());
+                reply("OK", arg);
+            }
+            continue;
+        }
+
+        if (cmd == "wait") {
+            QEventLoop loop;
+            QTimer::singleShot(arg.toInt() > 0 ? arg.toInt() : 1, &loop, &QEventLoop::quit);
+            loop.exec();
+            reply("OK", arg);
+            continue;
+        }
+
+        if (cmd == "shot") {
+            QPixmap pix = view.grab();
+            if (pix.isNull())
+                reply("ERR", "grab failed");
+            else if (!pix.save(arg, "PNG"))
+                reply("ERR", "save failed");
+            else
+                reply("OK", QString("%1x%2").arg(pix.width()).arg(pix.height()));
+            continue;
+        }
+
+        reply("ERR", "unknown command: " + cmd);
+    }
+
+    return 0;
+}
+'''
+
+QT_PRO = """QT += webkitwidgets
+CONFIG += c++11
+CONFIG -= app_bundle
+TEMPLATE = app
+TARGET = okqtweb
+SOURCES += okqtweb.cpp
+"""
+
+
+def _cache(name):
+    root = os.environ.get("OKWEBVIEW_CACHE") or os.path.join(
+        os.path.expanduser("~"), ".cache", "okwebview")
+    return os.path.join(root, name)
+
+
+def _pick_qmake():
+    candidates = ["qmake-qt5", "/usr/lib/qt5/bin/qmake", "qmake"]
+    for pattern in ("/usr/lib/*/qt5/bin/qmake",):
+        candidates.extend(sorted(glob.glob(pattern)))
+    for c in candidates:
+        path = c if os.path.isabs(c) else shutil.which(c)
+        if not path or not os.path.exists(path):
+            continue
+        try:
+            out = subprocess.run([path, "-v"], stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, timeout=10)
+            if "Qt version 5" in out.stdout.decode("utf-8", "ignore"):
+                return path
+        except Exception:
+            continue
+    return None
+
+
+def qt_available():
+    if not (shutil.which("make") and _pick_qmake()):
+        return False
+    if not glob.glob("/usr/include/*/qt5/QtWebKitWidgets/qwebview.h"):
+        return False
+    return True
+
+
+def build_qt_host(verbose=False):
+    h = hashlib.sha256((QT_CPP_SOURCE + QT_PRO).encode()).hexdigest()[:12]
+    d = _cache("qt-" + h)
+    exe = os.path.join(d, "okqtweb")
+    if os.path.exists(exe):
+        return exe
+    qmake = _pick_qmake()
+    if not qmake:
+        raise RuntimeError("找不到可用的 Qt5 qmake（装 qtbase5-dev）")
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "okqtweb.cpp"), "w") as f:
+        f.write(QT_CPP_SOURCE.lstrip("\n"))
+    with open(os.path.join(d, "okqtweb.pro"), "w") as f:
+        f.write(QT_PRO)
+    log = None if verbose else subprocess.DEVNULL
+    subprocess.check_call([qmake, "okqtweb.pro"], cwd=d, stdout=log, stderr=log)
+    subprocess.check_call(["make", "-j2"], cwd=d, stdout=log, stderr=log)
+    if not os.path.exists(exe):
+        raise RuntimeError("Qt 宿主编译失败：%s" % d)
+    return exe
+
+
+def _unescape(s):
+    out, i = [], 0
+    while i < len(s):
+        c = s[i]
+        if c == "\\" and i + 1 < len(s):
+            n = s[i + 1]
+            if n == "n":
+                out.append("\n"); i += 2; continue
+            if n == "r":
+                out.append("\r"); i += 2; continue
+            if n == "\\":
+                out.append("\\"); i += 2; continue
+        out.append(c); i += 1
+    return "".join(out)
+
+
+def _escape(s):
+    return s.replace("\\", "\\\\").replace("\r", "\\r").replace("\n", "\\n")
+
+
+class QtBackend:
+    """QtWebKit 常驻进程后端，无头可用。"""
+
+    name = 'qt'
+    supports_js = True
+    supports_shot = True
+
+    def __init__(self, timeout=30):
+        self.timeout = timeout
+        self.proc = None
+        self._title = ''
+        self._url = ''
+
+    def start(self):
+        if self.proc:
+            return self
+        exe = build_qt_host()
+        env = dict(os.environ)
+        env.setdefault("QT_QPA_PLATFORM", "offscreen")
+        if env.get("QT_QPA_PLATFORM") == "offscreen":
+            env.pop("DISPLAY", None)
+        self.proc = subprocess.Popen([exe], stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL,
+                                     env=env, text=True, bufsize=1)
+        return self
+
+    def _send(self, line):
+        self.start()
+        self.proc.stdin.write(line + "\n")
+        self.proc.stdin.flush()
+        resp = self.proc.stdout.readline()
+        if not resp:
+            raise RuntimeError("Qt 宿主进程退出")
+        tag, _, payload = resp.rstrip("\n").partition(" ")
+        if tag != "OK":
+            raise RuntimeError(_unescape(payload) or tag)
+        return _unescape(payload)
+
+    def open(self, url):
+        if '://' not in url:
+            url = 'http://' + url
+        self._title = self._send("load %s" % url)
+        self._url = self._send("url")
+        print('地址: %s' % self._url)
+        print('标题: %s' % (self._title or '(无)'))
+        return self._title
+
+    def js(self, script):
+        return self._send("js %s" % _escape(' '.join(script.split('\n'))))
+
+    def text(self):
+        return self._send("text")
+
+    def html(self):
+        return self._send("html")
+
+    def title(self):
+        return self._title
+
+    def url(self):
+        return self._url
+
+    def wait(self, ms):
+        return self._send("wait %d" % max(1, int(ms)))
+
+    def shot(self, path, delay_ms=500):
+        if delay_ms:
+            self._send("wait %d" % delay_ms)
+        return self._send("shot %s" % path)
+
+    def wait_for(self, script, timeout=10.0, interval=200):
+        import time
+        end = time.time() + timeout
+        while time.time() < end:
+            if self.js(script):
+                return True
+            self._send("wait %d" % interval)
+        raise RuntimeError("等待超时: %s" % script)
+
+    def forms(self):
+        return _js_json(self,
+                        "(function(){var r=[],e=document.querySelectorAll("
+                        "'input,select,textarea,button');for(var i=0;i<e.length;i++){"
+                        "r.push({tag:e[i].tagName.toLowerCase(),type:e[i].type||'',"
+                        "name:e[i].name||'',id:e[i].id||'',placeholder:e[i].placeholder||''});}"
+                        "return r;})()")
+
+    def links(self):
+        return _js_json(self,
+                        "(function(){var o=[];var a=document.querySelectorAll('a[href]');"
+                        "for(var i=0;i<a.length;i++)o.push({text:(a[i].textContent||'')"
+                        ".trim().replace(/\\s+/g,' '),href:a[i].href});return o;})()")
+
+    def close(self):
+        if not self.proc:
+            return
+        try:
+            self._send("quit")
+        except Exception:
+            pass
+        try:
+            self.proc.wait(timeout=5)
+        except Exception:
+            self.proc.kill()
+        self.proc = None
+
+
+def _js_json(backend, script):
+    import json
+    txt = backend.js(script)
+    try:
+        return json.loads(txt)
+    except Exception:
+        return []
+
+
+# =========================================================
+# PyQt5 后端（纯 Python 进程内）
+# =========================================================
+
+def pyqt_available():
+    try:
+        from PyQt5.QtWebKitWidgets import QWebView  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+class PyQtBackend:
+    name = 'pyqt'
+    supports_js = True
+    supports_shot = True
+
+    def __init__(self, timeout=30):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            os.environ.pop("DISPLAY", None)
+        from PyQt5.QtWidgets import QApplication
+        from PyQt5.QtWebKitWidgets import QWebView
+        self.app = QApplication.instance() or QApplication(['okwebview'])
+        self.view = QWebView()
+        self.view.resize(1280, 800)
+        self.view.show()
+        self.timeout = timeout
+        self._title = ''
+
+    def start(self):
+        return self
+
+    def open(self, url):
+        from PyQt5.QtCore import QUrl, QEventLoop, QTimer
+        if '://' not in url:
+            url = 'http://' + url
+        loop = QEventLoop()
+        state = {'done': False, 'ok': False}
+
+        def on_load(ok):
+            state['done'] = True
+            state['ok'] = bool(ok)
+            loop.quit()
+
+        self.view.loadFinished.connect(on_load)
+        self.view.load(QUrl(url))
+        t = QTimer()
+        t.setSingleShot(True)
+        t.timeout.connect(loop.quit)
+        t.start(int(self.timeout * 1000))
+        loop.exec_()
+        try:
+            self.view.loadFinished.disconnect(on_load)
+        except TypeError:
+            pass
+        if not state['done']:
+            raise RuntimeError("页面加载超时")
+        if not state['ok']:
+            raise RuntimeError("页面加载失败")
+        self._title = self.view.title()
+        print('地址: %s' % self.view.url().toString())
+        print('标题: %s' % (self._title or '(无)'))
+        return self._title
+
+    def js(self, script):
+        v = self.view.page().mainFrame().evaluateJavaScript(
+            ' '.join(script.split('\n')))
+        if isinstance(v, bool):
+            return 'true' if v else 'false'
+        if v is None:
+            return 'null'
+        if isinstance(v, (dict, list)):
+            import json
+            return json.dumps(v, ensure_ascii=False)
+        return str(v)
+
+    def text(self):
+        return str(self.js('document.body.innerText'))
+
+    def html(self):
+        return self.view.page().mainFrame().toHtml()
+
+    def title(self):
+        return self._title
+
+    def url(self):
+        return self.view.url().toString()
+
+    def wait(self, ms):
+        from PyQt5.QtCore import QEventLoop, QTimer
+        loop = QEventLoop()
+        QTimer.singleShot(max(1, int(ms)), loop.quit)
+        loop.exec_()
+        return int(ms)
+
+    def shot(self, path, delay_ms=500):
+        from PyQt5.QtCore import QEventLoop, QTimer
+        if delay_ms:
+            loop = QEventLoop()
+            QTimer.singleShot(int(delay_ms), loop.quit)
+            loop.exec_()
+        pix = self.view.grab()
+        if pix is None or pix.isNull():
+            raise RuntimeError("截图失败")
+        if not pix.save(path, "PNG"):
+            raise RuntimeError("保存失败: %s" % path)
+        return '%dx%d' % (pix.width(), pix.height())
+
+    def wait_for(self, script, timeout=10.0, interval=200):
+        import time
+        end = time.time() + timeout
+        while time.time() < end:
+            if self.js(script) not in ('', 'null', 'false'):
+                return True
+            from PyQt5.QtCore import QEventLoop, QTimer
+            loop = QEventLoop()
+            QTimer.singleShot(interval, loop.quit)
+            loop.exec_()
+        raise RuntimeError("等待超时: %s" % script)
+
+    def forms(self):
+        return _js_json(self,
+                        "(function(){var r=[],e=document.querySelectorAll("
+                        "'input,select,textarea,button');for(var i=0;i<e.length;i++){"
+                        "r.push({tag:e[i].tagName.toLowerCase(),type:e[i].type||'',"
+                        "name:e[i].name||'',id:e[i].id||'',placeholder:e[i].placeholder||''});}"
+                        "return r;})()")
+
+    def links(self):
+        return _js_json(self,
+                        "(function(){var o=[];var a=document.querySelectorAll('a[href]');"
+                        "for(var i=0;i<a.length;i++)o.push({text:(a[i].textContent||'')"
+                        ".trim().replace(/\\s+/g,' '),href:a[i].href});return o;})()")
+
+    def close(self):
+        pass
+
+
+# =========================================================
+# GTK 后端（WebKit2GTK，需真实 X）
+# =========================================================
+
+def gtk_available():
+    if not os.environ.get('DISPLAY'):
+        return False
+    try:
+        import gi
+        gi.require_version('Gtk', '3.0')
+        gi.require_version('WebKit2', '4.0')
+        from gi.repository import Gtk, WebKit2  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+class GtkBackend:
+    name = 'gtk'
+    supports_js = True
+    supports_shot = False
+
+    def __init__(self, timeout=20):
+        import gi
+        gi.require_version('Gtk', '3.0')
+        gi.require_version('WebKit2', '4.0')
+        from gi.repository import Gtk, WebKit2
+        self.Gtk = Gtk
+        self.WebKit2 = WebKit2
+        self.timeout = timeout
+        self.win = Gtk.OffscreenWindow()
+        self.view = WebKit2.WebView()
+        self.win.add(self.view)
+        self.win.show_all()
+        self._title = ''
+        self._url = ''
+
+    def start(self):
+        return self
+
+    def _run(self, on_done):
+        from gi.repository import GLib
+        GLib.timeout_add_seconds(self.timeout, self.Gtk.main_quit)
+        self.Gtk.main()
+        return on_done
+
+    def open(self, url):
+        from gi.repository import GLib
+        if '://' not in url:
+            url = 'http://' + url
+        state = {'done': False}
+
+        def on_load(webview, event):
+            if event != self.WebKit2.LoadEvent.FINISHED or state['done']:
+                return
+            state['done'] = True
+            self._title = webview.get_title() or ''
+            self._url = webview.get_uri() or url
+            GLib.idle_add(self.Gtk.main_quit)
+
+        self.view.connect('load-changed', on_load)
+        self.view.load_uri(url)
+        GLib.timeout_add_seconds(self.timeout, self.Gtk.main_quit)
+        self.Gtk.main()
+        if not state['done']:
+            raise RuntimeError('GTK 页面加载超时')
+        print('地址: %s' % self._url)
+        print('标题: %s' % (self._title or '(无)'))
+        return self._title
+
+    def js(self, script):
+        from gi.repository import GLib
+        box = {'value': None, 'done': False}
+
+        def done(source, finished, user_data=None):
+            try:
+                v = source.run_javascript_finish(finished).get_js_value()
+                if v.is_string():
+                    box['value'] = v.to_string()
+                elif v.is_number():
+                    box['value'] = str(v.to_double())
+                elif v.is_boolean():
+                    box['value'] = 'true' if v.to_boolean() else 'false'
+                elif v.is_null():
+                    box['value'] = 'null'
+                else:
+                    box['value'] = v.to_string()
+            except Exception as e:
+                box['value'] = 'ERR %s' % e
+            box['done'] = True
+            GLib.idle_add(self.Gtk.main_quit)
+
+        self.view.run_javascript(' '.join(script.split('\n')), None, done, None)
+        GLib.timeout_add_seconds(10, self.Gtk.main_quit)
+        self.Gtk.main()
+        return box['value']
+
+    def text(self):
+        txt = self.js('document.body.innerText')
+        return '' if txt is None else str(txt)
+
+    def html(self):
+        return self.js('document.documentElement.outerHTML') or ''
+
+    def title(self):
+        return self._title
+
+    def url(self):
+        return self._url
+
+    def wait(self, ms):
+        from gi.repository import GLib
+        GLib.timeout_add(max(1, int(ms)), self.Gtk.main_quit)
+        self.Gtk.main()
+        return int(ms)
+
+    def shot(self, path, delay_ms=500):
+        raise RuntimeError('GTK 后端暂不支持截图，请用 qt / pyqt')
+
+    def forms(self):
+        return _js_json(self,
+                        "(function(){var r=[],e=document.querySelectorAll("
+                        "'input,select,textarea,button');for(var i=0;i<e.length;i++){"
+                        "r.push({tag:e[i].tagName.toLowerCase(),type:e[i].type||'',"
+                        "name:e[i].name||'',id:e[i].id||'',placeholder:e[i].placeholder||''});}"
+                        "return r;})()")
+
+    def links(self):
+        return _js_json(self,
+                        "(function(){var o=[];var a=document.querySelectorAll('a[href]');"
+                        "for(var i=0;i<a.length;i++)o.push({text:(a[i].textContent||'')"
+                        ".trim().replace(/\\s+/g,' '),href:a[i].href});return o;})()")
+
+    def close(self):
+        pass
+
+
+# =========================================================
+# 后端选择
+# =========================================================
+
+def backend_status():
+    return {
+        'qt': qt_available(),
+        'pyqt': pyqt_available(),
+        'gtk': gtk_available(),
+        'http': True,
+    }
+
+
+def create_backend(name='auto', cookie_file=None, insecure=False, verbose=False):
+    """按名创建后端；auto 依次探测 qt -> pyqt -> gtk -> http。"""
+    status = backend_status()
+
+    if name == 'auto':
+        for cand in BACKEND_ORDER:
+            if not status.get(cand):
+                continue
+            try:
+                if cand == 'http':
+                    return HttpBackend(cookie_file, insecure)
+                if cand == 'qt':
+                    b = QtBackend()
+                    b.start()
+                    return b
+                if cand == 'pyqt':
+                    return PyQtBackend()
+                if cand == 'gtk':
+                    return GtkBackend()
+            except Exception as e:
+                if verbose:
+                    print('后端 %s 不可用: %s' % (cand, e), file=sys.stderr)
+                continue
+        return HttpBackend(cookie_file, insecure)
+
+    if name in status and not status[name]:
+        raise RuntimeError('后端 %s 当前不可用（依赖缺失或缺少 DISPLAY）' % name)
+    if name == 'http':
+        return HttpBackend(cookie_file, insecure)
+    if name == 'qt':
+        return QtBackend()
+    if name == 'pyqt':
+        return PyQtBackend()
+    if name == 'gtk':
+        return GtkBackend()
+    raise RuntimeError('未知后端: %s' % name)
+
+
+# =========================================================
+# 统一命令层
+# =========================================================
+
+FORM_FIELDS_JS = '''(function(){
+var els=document.querySelectorAll('input,select,textarea,button'), r=[];
+for(var i=0;i<els.length;i++){
+  var x=els[i];
+  if(x.type=='hidden') continue;
+  var rc=x.getBoundingClientRect();
+  if(rc.width<2||rc.height<2) continue;
+  if(x.tagName=='TEXTAREA' && (x.value||'').length>40) continue;
+  var idx=r.length;
+  x.setAttribute('data-okf', idx);
+  r.push({idx:idx, tag:x.tagName.toLowerCase(), type:(x.type||'').toLowerCase(),
+    name:x.name||'', id:x.id||'', ph:x.placeholder||'',
+    title:x.title||'', aria:x.getAttribute('aria-label')||'',
+    val:(x.value||'').slice(0,40)});
+}
+return r;})()'''
+
+
+def _fill_script(selector, value):
+    import json
+    return ("(function(){var e=document.querySelector(%s);if(!e)return 'not found';"
+            "e.focus();e.value=%s;"
+            "e.dispatchEvent(new Event('input',{bubbles:true}));"
+            "e.dispatchEvent(new Event('change',{bubbles:true}));return 'ok';})()"
+            % (json.dumps(selector), json.dumps(value)))
+
+
+def do_form_mode(backend):
+    """引导式表单：逐项询问，最后询问是否提交。"""
+    fields = _js_json(backend, FORM_FIELDS_JS) or []
+    if not fields:
+        print('页面上没有可填写的元素')
+        return
+
+    fills = []
+    submits = []
+    print('发现 %d 个可填项' % len(fields))
+    for f in fields:
+        kind = f.get('type') or f.get('tag')
+        label = (f.get('id') or f.get('name') or f.get('ph')
+                 or f.get('title') or f.get('aria') or '')
+        tag = '%s %s' % (kind, label)
+        if kind in ('submit', 'button', 'reset', 'image'):
+            submits.append(f)
+            continue
+        try:
+            ans = input('%s（回车跳过）: ' % tag).strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if ans:
+            fills.append((f, ans))
+
+    for f, ans in fills:
+        backend.js(_fill_script('[data-okf="%d"]' % f['idx'], ans))
+        print('已填 %s = %s' % (f.get('id') or f.get('name') or f.get('tag'), ans))
+
+    if not fills:
+        print('没有填写内容')
+        return
+
+    if not submits:
+        try:
+            ans = input('提交? (y/n): ').strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return
+        if ans not in ('y', 'yes'):
+            print('未提交')
+            return
+        backend.js("(function(){var e=document.querySelector('[data-okf=\"0\"]');"
+                   "var f=(e&&e.form)||document.querySelector('form');"
+                   "if(!f)return 'noform';"
+                   "if(f.requestSubmit){f.requestSubmit();}else{f.submit();}return 'ok';})()")
+        print('已提交')
+        return
+
+    for b in submits:
+        label = b.get('id') or b.get('name') or ''
+        try:
+            ans = input('提交 %s? (y/n): ' % (label or b.get('type'))).strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return
+        if ans in ('y', 'yes'):
+            backend.js("(function(){var e=document.querySelector('[data-okf=\"%d\"]');"
+                       "if(!e)return 'not found';e.click();return 'ok';})()" % b['idx'])
+            print('已点击 %s' % (label or b.get('type')))
+            return
+    print('未提交')
+
+
+def do_forms(backend, show_hidden=False):
+    """窄屏友好输出：一行一个元素，默认跳过 hidden。"""
+    items = backend.forms() or []
+    total = 0
+    for f in items:
+        if 'fields' in f:
+            print('表单%s %s' % (f.get('index'), f.get('method')))
+            for fl in f['fields']:
+                if fl['type'] == 'hidden' and not show_hidden:
+                    continue
+                total += 1
+                print('%d %s %s' % (total, fl['type'], fl['name']))
+            continue
+        if f.get('type') == 'hidden' and not show_hidden:
+            continue
+        total += 1
+        label = f.get('id') or f.get('name') or f.get('placeholder') or ''
+        line = '%d %s %s' % (total, f.get('type') or f.get('tag'), label)
+        print(line.rstrip())
+    if not total:
+        print('没有可见输入元素')
+
+
+
+LINK_BATCH = 10
+
+
+def print_links(items, offset):
+    """打印一批链接，编号接续；返回下一批起点。"""
+    chunk = items[offset:offset + LINK_BATCH]
+    if not chunk:
+        print('没有更多链接')
+        return offset
+    for i, l in enumerate(chunk, offset + 1):
+        text = (l.get('text') or '').replace('\n', ' ').strip()[:40]
+        print('%d %s' % (i, text or '(无文字)'))
+        print('  %s' % (l.get('href') or ''))
+    nxt = offset + len(chunk)
+    if nxt < len(items):
+        print('共 %d 条，输入 l 0 看下一批' % len(items))
+    else:
+        print('共 %d 条，已到末尾' % len(items))
+    return nxt
+
+
+def do_links(backend, limit=30):
+    for i, l in enumerate((backend.links() or [])[:limit]):
+        print('%d. %s -> %s' % (i, (l.get('text') or '')[:60], l.get('href')))
+    if len(backend.links() or []) > limit:
+        print('仅显示前 %d 条' % limit)
+
+
+def do_fill(backend, selector, value):
+    import json
+    script = ("(function(){var e=document.querySelector(%s);if(!e)return 'not found';"
+              "e.focus();e.value=%s;"
+              "e.dispatchEvent(new Event('input',{bubbles:true}));"
+              "e.dispatchEvent(new Event('change',{bubbles:true}));return 'ok';})()"
+              % (json.dumps(selector), json.dumps(value)))
+    print(backend.js(script))
+
+
+def do_click(backend, selector):
+    import json
+    script = ("(function(){var e=document.querySelector(%s);if(!e)return 'not found';"
+              "e.click();return 'ok';})()" % json.dumps(selector))
+    print(backend.js(script))
+
+
+SEARCH_URL = os.environ.get('OKWEBVIEW_SEARCH') or \
+    'https://cn.bing.com/search?q=%s'
+
+
+def search_url(keyword):
+    return SEARCH_URL % urllib.parse.quote(keyword)
+
+
+ALIASES = {
+    'o': 'open', 'j': 'js', 't': 'text', 'm': 'html', 'i': 'title',
+    'u': 'url', 'f': 'forms', 'e': 'forms', 'g': 'search', 'l': 'links',
+    'v': 'fill', 'c': 'click', 'd': 'download',
+    's': 'shot', 'p': 'post', 'k': 'cookies', 'w': 'wait',
+    'b': 'backend', 'q': 'quit', 'x': 'quit', 'h': 'help', '?': 'help',
+}
+
+
+SEARCH_BOX_JS = '''(function(kw){
+var el=document.querySelector(
+  'input[type=search],input[type=text],input[name=q],input[name=wd],input[name=word],input[name=query]');
+if(!el) return 'none';
+el.focus(); el.value=kw;
+el.dispatchEvent(new Event('input',{bubbles:true}));
+el.dispatchEvent(new Event('change',{bubbles:true}));
+var f=el.form;
+if(f){ if(f.requestSubmit){f.requestSubmit();}else{f.submit();} return 'form'; }
+var btn=document.querySelector('input[type=submit],button[type=submit]');
+if(btn){ btn.click(); return 'click'; }
+return 'typed';})(%s)'''
+
+
+def search_in_page(backend, keyword):
+    import json
+    try:
+        return backend.js(SEARCH_BOX_JS % json.dumps(keyword, ensure_ascii=False))
+    except Exception:
+        return 'none'
+
+
+def repl(backend, cookie_file=None, insecure=False):
+    print('okwebview（后端 %s），? 看命令，q 退出。' % backend.name)
+    link_cache = {'items': None, 'offset': 0}
+    while True:
+        try:
+            line = input('okwebview> ').strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not line:
+            continue
+        parts = line.split()
+        cmd, args = parts[0], parts[1:]
+        numeric = cmd.isdigit()
+        cmd = ALIASES.get(cmd, cmd)
+        try:
+            if numeric:
+                n = int(cmd)
+                if link_cache['items'] is None:
+                    link_cache['items'] = backend.links() or []
+                items = link_cache['items']
+                if n == 0:
+                    if link_cache['items'] is None:
+                        link_cache['items'] = backend.links() or []
+                    link_cache['offset'] = print_links(items,
+                                                       link_cache['offset'])
+                elif 1 <= n <= len(items):
+                    href = items[n - 1].get('href') or ''
+                    if not href:
+                        print('该条没有网址')
+                    else:
+                        backend.open(href)
+                        link_cache['items'] = None
+                        link_cache['offset'] = 0
+                else:
+                    print('编号超出范围，共 %d 条' % len(items))
+                continue
+            if cmd in ('quit', 'exit', 'q'):
+                break
+            elif cmd in ('help', 'h', '?'):
+                print_help()
+            elif cmd in ('open', 'o'):
+                backend.open(args[0])
+                link_cache['items'] = None
+                link_cache['offset'] = 0
+            elif cmd in ('search', 'g'):
+                if not args:
+                    print('用法: f 关键词')
+                else:
+                    keyword = ' '.join(args)
+                    mode = search_in_page(backend, keyword)
+                    if mode in ('form', 'click', 'typed'):
+                        print('已在当前页搜索: %s（%s）' % (keyword, mode))
+                        if mode == 'typed':
+                            backend.open(search_url(keyword))
+                    else:
+                        backend.open(search_url(keyword))
+            elif cmd == 'js':
+                if not args:
+                    print('用法: js 表达式')
+                else:
+                    print(backend.js(' '.join(args)))
+            elif cmd == 'text':
+                print(backend.text()[:4000])
+            elif cmd == 'html':
+                print(backend.html()[:4000])
+            elif cmd == 'title':
+                print(backend.title())
+            elif cmd == 'url':
+                print(backend.url())
+            elif cmd == 'forms':
+                do_form_mode(backend)
+            elif cmd == 'links':
+                if args and args[0] == '0':
+                    if link_cache['items'] is None:
+                        link_cache['items'] = backend.links() or []
+                    link_cache['offset'] = print_links(link_cache['items'],
+                                                       link_cache['offset'])
+                else:
+                    link_cache['items'] = backend.links() or []
+                    link_cache['offset'] = print_links(link_cache['items'], 0)
+            elif cmd == 'fill':
+                do_fill(backend, args[0], ' '.join(args[1:]))
+            elif cmd == 'click':
+                do_click(backend, args[0])
+            elif cmd == 'shot':
+                print(backend.shot(args[0] if args else 'okwebview.png'))
+            elif cmd == 'post':
+                backend.post(args)
+            elif cmd in ('download', 'd'):
+                if not args:
+                    print('用法: d URL [文件名]')
+                else:
+                    target = args[0]
+                    if target.isdigit() and link_cache['items']:
+                        idx = int(target)
+                        if 1 <= idx <= len(link_cache['items']):
+                            target = link_cache['items'][idx - 1].get('href') or ''
+                    rest = args[1:]
+                    out = rest[0] if rest else None
+                    th = int(rest[1]) if len(rest) > 1 and rest[1].isdigit() else 4
+                    if is_ed2k(target):
+                        run_ed2k(target, out, th)
+                    elif is_torrent(target):
+                        run_bt(target, out or '.', th, insecure, 0)
+                    else:
+                        Downloader(target, out, threads=th,
+                                   insecure=insecure).run()
+            elif cmd == 'wait':
+                print(backend.wait(int(args[0]) if args else 500))
+            elif cmd == 'cookies':
+                for c in getattr(backend, 'cookies_list', lambda: [])():
+                    print(c)
+            elif cmd in ('backend', 'switch'):
+                if args:
+                    target = args[0]
+                    old_url = backend.url()
+                    try:
+                        newb = create_backend(target, cookie_file, insecure,
+                                              verbose=False)
+                    except Exception as e:
+                        print('切换失败: %s' % e)
+                    else:
+                        backend.close()
+                        backend = newb
+                        print('已切换到 %s' % backend.name)
+                        if old_url:
+                            try:
+                                backend.open(old_url)
+                            except Exception as e:
+                                print('重新加载失败: %s' % e)
+                else:
+                    print(backend.name)
+            elif cmd in BACKEND_ORDER:
+                old_url = backend.url()
+                try:
+                    newb = create_backend(cmd, cookie_file, insecure,
+                                          verbose=False)
+                except Exception as e:
+                    print('切换失败: %s' % e)
+                else:
+                    backend.close()
+                    backend = newb
+                    print('已切换到 %s' % backend.name)
+                    if old_url:
+                        try:
+                            backend.open(old_url)
+                        except Exception as e:
+                            print('重新加载失败: %s' % e)
+            else:
+                hint = ALIASES.get(cmd[:1])
+                if hint:
+                    print('未知命令，是不是要输入 %s' % cmd[:1])
+                else:
+                    print('未知命令，? 看帮助')
+        except Exception as e:
+            print('错误: %s' % e)
+
+
+def print_help():
+    print('''命令（左边单字母即可）:
+ o URL   打开网页
+ g 关键词 搜索
+ j 表达式 执行 JS
+ t       纯文本
+ m       HTML
+ i       标题
+ u       地址
+ f       表单
+ l       链接列表
+ 数字    打开该编号链接
+ l 0     下一批
+ v 选择器 值  填值
+ c 选择器     点击
+ s 文件  截图
+ p k=v   POST
+ k       Cookie
+ w 毫秒  等待
+ b [qt|pyqt|gtk|http]  切换后端
+ q       退出''')
+
+
+# =========================================================
+# 下载模块（纯标准库，多线程分段）
+# =========================================================
+
+import threading
+import time
+
+
+def _human(n):
+    for unit in ('B', 'KB', 'MB', 'GB'):
+        if n < 1024 or unit == 'GB':
+            return ('%.2f%s' % (n, unit)) if unit != 'B' else ('%d B' % n)
+        n /= 1024.0
+
+
+def _filename_from(url, headers=None):
+    if headers:
+        cd = headers.get('Content-Disposition') or ''
+        if 'filename=' in cd:
+            name = cd.split('filename=')[-1].strip().strip('"')
+            if name:
+                return os.path.basename(name)
+    name = os.path.basename(urllib.parse.urlparse(url).path)
+    name = urllib.parse.unquote(name) or 'download.bin'
+    return name
+
+
+class Downloader(object):
+    """多线程分段下载。服务器不支持 Range 时自动退回单线程。"""
+
+    def __init__(self, url, output=None, threads=4, timeout=30,
+                 insecure=False, headers=None, auth=None,
+                 resume=True, retries=3):
+        self.resume = resume
+        self.retries = max(1, int(retries))
+        self.auth = auth
+        self.scheme = urllib.parse.urlparse(url).scheme or 'http'
+        # URL 内嵌 user:pass 时自动提取，并从地址中去掉
+        parsed = urllib.parse.urlparse(url)
+        if parsed.username and not auth:
+            self.auth = (urllib.parse.unquote(parsed.username),
+                         urllib.parse.unquote(parsed.password or ''))
+            netloc = parsed.hostname or ''
+            if parsed.port:
+                netloc += ':%d' % parsed.port
+            url = urllib.parse.urlunparse(parsed._replace(netloc=netloc))
+        self.url = url
+        self.output = output
+        self.threads = max(1, int(threads))
+        self.timeout = timeout
+        self.insecure = insecure
+        self.headers = {
+            'User-Agent': 'okwebview/1.2 (python downloader)',
+            'Accept-Encoding': 'identity',
+        }
+        if headers:
+            self.headers.update(headers)
+        self._ctx = ssl._create_unverified_context() if insecure else None
+        self.total = 0
+        self.range_ok = False
+        self.done = 0
+        self.lock = threading.Lock()
+        self.wlock = threading.Lock()
+        self.errors = []
+
+    # ---- HTTP ----
+    def _opener(self):
+        if self._ctx:
+            return urllib.request.build_opener(
+                urllib.request.HTTPSHandler(context=self._ctx))
+        return urllib.request.build_opener()
+
+    def probe(self):
+        if self.scheme == 'file':
+            path = urllib.request.url2pathname(
+                urllib.parse.urlparse(self.url).path)
+            self.total = os.path.getsize(path)
+            self.range_ok = False
+            if self.output is None:
+                self.output = os.path.basename(path) or 'download.bin'
+            return self
+
+        req = urllib.request.Request(self.url, headers=dict(self.headers,
+                                                            **{'Range': 'bytes=0-0'}))
+        resp = self._opener().open(req, timeout=self.timeout)
+        status = getattr(resp, 'status', None) or 200
+        headers = getattr(resp, 'headers', {}) or {}
+        if status == 206:
+            cr = resp.headers.get('Content-Range', '')
+            try:
+                self.total = int(cr.split('/')[-1])
+            except Exception:
+                self.total = 0
+            self.range_ok = self.total > 0
+        else:
+            self.total = int(headers.get('Content-Length') or 0)
+            self.range_ok = False
+        if self.output is None:
+            self.output = _filename_from(self.url, headers)
+        resp.close()
+        return self
+
+    def _progress(self, t0, base=0):
+        while not getattr(self, '_stop', False):
+            time.sleep(0.3)
+            with self.lock:
+                done = self.done
+            elapsed = max(1e-6, time.time() - t0)
+            speed = done / elapsed
+            if self.total:
+                pct = 100.0 * done / self.total
+                sys.stdout.write('\r  %5.1f%%  %s/%s  %s/s   ' % (
+                    pct, _human(done), _human(self.total), _human(speed)))
+            else:
+                sys.stdout.write('\r  %s  %s/s   ' % (_human(done), _human(speed)))
+            sys.stdout.flush()
+        sys.stdout.write('\n')
+
+    def _fetch_part(self, start, end, handle):
+        req = urllib.request.Request(
+            self.url,
+            headers=dict(self.headers, **{'Range': 'bytes=%d-%d' % (start, end)}))
+        resp = self._opener().open(req, timeout=self.timeout)
+        handle.seek(start)
+        while True:
+            block = resp.read(65536)
+            if not block:
+                break
+            handle.write(block)
+            with self.lock:
+                self.done += len(block)
+        resp.close()
+
+    def _copy_local(self, path):
+        src = urllib.request.url2pathname(urllib.parse.urlparse(self.url).path)
+        if os.path.abspath(src) == os.path.abspath(path):
+            raise RuntimeError('源文件与目标文件相同')
+        with open(src, 'rb') as fi, open(path, 'wb') as fo:
+            while True:
+                block = fi.read(65536)
+                if not block:
+                    break
+                fo.write(block)
+                with self.lock:
+                    self.done += len(block)
+
+    def _single(self, path):
+        headers = dict(self.headers)
+        if self.auth:
+            headers['Authorization'] = 'Basic ' + base64.b64encode(
+                ('%s:%s' % self.auth).encode()).decode()
+        have = 0
+        if (self.resume and self.scheme in ('http', 'https') and self.range_ok
+                and os.path.exists(path)):
+            have = os.path.getsize(path)
+            if have >= self.total:
+                have = 0
+        if have > 0:
+            headers['Range'] = 'bytes=%d-' % have
+            print('  续传自 %s' % _human(have))
+        req = urllib.request.Request(self.url, headers=headers)
+        resp = self._opener().open(req, timeout=self.timeout)
+        if not self.total:
+            try:
+                self.total = int(resp.headers.get('Content-Range', '').split('/')[-1])
+            except Exception:
+                self.total = int(resp.headers.get('Content-Length') or 0)
+        mode = 'ab' if have > 0 else 'wb'
+        if have:
+            with self.lock:
+                self.done = have
+        with open(path, mode) as f:
+            while True:
+                block = resp.read(65536)
+                if not block:
+                    break
+                f.write(block)
+                with self.lock:
+                    self.done += len(block)
+        resp.close()
+
+    def _ftp(self, path):
+        """FTP 走 ftplib，大块传输；支持 REST 续传。"""
+        import ftplib
+        parsed = urllib.parse.urlparse(self.url)
+        host = parsed.hostname or ''
+        port = parsed.port or 21
+        if parsed.username:
+            user = urllib.parse.unquote(parsed.username)
+            pw = urllib.parse.unquote(parsed.password or '')
+        elif self.auth:
+            user, pw = self.auth
+        else:
+            user, pw = 'anonymous', 'anonymous@'
+        remote = urllib.parse.unquote(parsed.path.lstrip('/'))
+        ftp = ftplib.FTP()
+        ftp.connect(host, port, timeout=self.timeout)
+        ftp.login(user, pw)
+        ftp.voidcmd('TYPE I')
+        try:
+            size = ftp.size(remote)
+            if size:
+                self.total = size
+        except Exception:
+            pass
+        have = 0
+        if self.resume and os.path.exists(path) and self.total:
+            have = os.path.getsize(path)
+            if have >= self.total:
+                have = 0
+        if have > 0:
+            print('  续传自 %s' % _human(have))
+            with self.lock:
+                self.done = have
+        with open(path, 'ab' if have else 'wb') as f:
+            def cb(block):
+                f.write(block)
+                with self.lock:
+                    self.done += len(block)
+            try:
+                ftp.retrbinary('RETR ' + remote, cb, blocksize=262144,
+                               rest=have if have else None)
+            except TypeError:
+                ftp.retrbinary('RETR ' + remote, cb, blocksize=262144,
+                               rest=have)
+        ftp.quit()
+
+    def _retry(self, fn, *a):
+        last = None
+        for i in range(self.retries):
+            try:
+                return fn(*a)
+            except Exception as e:
+                last = e
+                if i + 1 < self.retries:
+                    print('  失败(%s)，%d 秒后重试 %d/%d' % (
+                        e, i + 1, i + 1, self.retries - 1))
+                    time.sleep(i + 1)
+        raise last
+
+    def run(self):
+        if not self.total and not self.range_ok:
+            self.probe()
+        if self.scheme == 'file' and self.output is None:
+            self.output = os.path.basename(
+                urllib.request.url2pathname(urllib.parse.urlparse(self.url).path))
+        path = self.output
+        t0 = time.time()
+        self.done = 0
+        self._stop = False
+        th = threading.Thread(target=self._progress, args=(t0,))
+        th.daemon = True
+        th.start()
+
+        try:
+            if self.scheme == 'file':
+                self._copy_local(path)
+            elif self.scheme == 'ftp':
+                self._retry(self._ftp, path)
+            elif self.range_ok and self.total >= 1024 * 1024 and self.threads > 1:
+                span = self.total // self.threads
+                ranges = []
+                for i in range(self.threads):
+                    start = i * span
+                    end = self.total - 1 if i == self.threads - 1 else (start + span - 1)
+                    if start <= end:
+                        ranges.append((start, end))
+                with open(path, 'wb') as f:
+                    f.truncate(self.total)
+
+                def worker(start, end):
+                    try:
+                        with open(path, 'r+b') as fh:
+                            self._fetch_part(start, end, fh)
+                    except Exception as e:
+                        with self.lock:
+                            self.errors.append(str(e))
+
+                ts = [threading.Thread(target=worker, args=r) for r in ranges]
+                for t in ts:
+                    t.start()
+                for t in ts:
+                    t.join()
+                if self.errors:
+                    raise RuntimeError('分段下载失败: %s' % self.errors[0])
+            else:
+                self._retry(self._single, path)
+        finally:
+            self._stop = True
+            time.sleep(0.4)
+
+        size = os.path.getsize(path)
+        print('已保存 %s（%s，线程 %d）' % (path, _human(size),
+                                         self.threads if self.range_ok else 1))
+        return path
+
+
+def parse_peers(text):
+    out = []
+    for item in (text or '').replace(';', ',').split(','):
+        item = item.strip()
+        if not item:
+            continue
+        if ':' in item:
+            host, port = item.rsplit(':', 1)
+            out.append((host.strip('[]'), int(port)))
+    return out
+
+
+
+# ---------------- ED2K / eMule ----------------
+ED2K_TSIZE = 9728000
+ED2K_BSIZE = 18432
+ED2K_SERVERLIST = 'http://upd.emule-security.org/server.met'
+ED2K_STAG = 0x15
+
+
+def _md4(msg):
+    """纯 Python MD4（RFC1320）。"""
+    def rotl(x, n):
+        x &= 0xffffffff
+        return ((x << n) | (x >> (32 - n))) & 0xffffffff
+    h0, h1, h2, h3 = 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476
+    ml = len(msg) * 8
+    msg = msg + b'\x80'
+    msg += b'\x00' * ((56 - len(msg) % 64) % 64)
+    msg += struct.pack('<Q', ml)
+    for off in range(0, len(msg), 64):
+        x = struct.unpack('<16I', msg[off:off + 64])
+        a, b, c, d = h0, h1, h2, h3
+        for i in range(16):
+            k = i; s = (3, 7, 11, 19)[i % 4]
+            if i % 4 == 0:
+                a = rotl(a + ((b & c) | (~b & d)) + x[k], s)
+            elif i % 4 == 1:
+                d = rotl(d + ((a & b) | (~a & c)) + x[k], s)
+            elif i % 4 == 2:
+                c = rotl(c + ((d & a) | (~d & b)) + x[k], s)
+            else:
+                b = rotl(b + ((c & d) | (~c & a)) + x[k], s)
+        for i in range(16):
+            k = (i % 4) * 4 + i // 4; s = (3, 5, 9, 13)[i % 4]
+            if i % 4 == 0:
+                a = rotl(a + ((b & c) | (b & d) | (c & d)) + x[k] + 0x5a827999, s)
+            elif i % 4 == 1:
+                d = rotl(d + ((a & b) | (a & c) | (b & c)) + x[k] + 0x5a827999, s)
+            elif i % 4 == 2:
+                c = rotl(c + ((d & a) | (d & b) | (a & b)) + x[k] + 0x5a827999, s)
+            else:
+                b = rotl(b + ((c & d) | (c & a) | (d & a)) + x[k] + 0x5a827999, s)
+        order = (0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15)
+        for i in range(16):
+            k = order[i]; s = (3, 9, 11, 15)[i % 4]
+            if i % 4 == 0:
+                a = rotl(a + (b ^ c ^ d) + x[k] + 0x6ed9eba1, s)
+            elif i % 4 == 1:
+                d = rotl(d + (a ^ b ^ c) + x[k] + 0x6ed9eba1, s)
+            elif i % 4 == 2:
+                c = rotl(c + (d ^ a ^ b) + x[k] + 0x6ed9eba1, s)
+            else:
+                b = rotl(b + (c ^ d ^ a) + x[k] + 0x6ed9eba1, s)
+        h0 = (h0 + a) & 0xffffffff
+        h1 = (h1 + b) & 0xffffffff
+        h2 = (h2 + c) & 0xffffffff
+        h3 = (h3 + d) & 0xffffffff
+    return struct.pack('<4I', h0, h1, h2, h3)
+
+
+def ed2k_hash_parts(parts):
+    if len(parts) == 1:
+        return parts[0].hex().upper()
+    return _md4(b''.join(parts)).hex().upper()
+
+
+def ed2k_hash_file(path):
+    """返回 (ed2k 哈希, 大小, 分片哈希列表)"""
+    size = os.path.getsize(path)
+    parts = []
+    with open(path, 'rb') as f:
+        while True:
+            b = f.read(ED2K_TSIZE)
+            if not b:
+                break
+            parts.append(_md4(b))
+    if size and size % ED2K_TSIZE == 0:
+        parts.append(_md4(b''))
+    return ed2k_hash_parts(parts), size, parts
+
+
+ED2K_RE = re.compile(r'ed2k://\|file\|([^|]+)\|(\d+)\|([0-9a-fA-F]{32})\|', re.I)
+
+
+def is_ed2k(target):
+    return target.lower().startswith('ed2k://')
+
+
+def ed2k_parse(link):
+    m = ED2K_RE.search(link)
+    if not m:
+        raise ValueError('不是合法的 ed2k 链接: %s' % link)
+    return m.group(1), int(m.group(2)), m.group(3).upper()
+
+
+def _ed_tag_str(tid, val):
+    return b'\x02' + struct.pack('<H', 1) + bytes([tid]) + \
+        struct.pack('<H', len(val)) + val
+
+
+def _ed_tag_int(tid, val):
+    return b'\x03' + struct.pack('<H', 1) + bytes([tid]) + struct.pack('<I', val)
+
+
+def _ed_pkt(op, pl):
+    return b'\xe3' + struct.pack('<I', len(pl) + 1) + bytes([op]) + pl
+
+
+def _ed_hello():
+    tags = (_ed_tag_str(0x01, b'okwebview') + _ed_tag_int(0x11, 0x3c) +
+            _ed_tag_int(0xf9, 0))
+    return _ed_pkt(0x01, b'\x10' + os.urandom(16) + struct.pack('<I', 0x00ABCDEF) +
+                   struct.pack('<H', 4662) + struct.pack('<I', 3) + tags +
+                   struct.pack('<I', 0) + struct.pack('<H', 0))
+
+
+def _ed_muleinfo():
+    tags = (_ed_tag_int(0x20, 0) + _ed_tag_int(0x22, 4) +
+            _ed_tag_int(0x21, 4662) + _ed_tag_int(0x23, 3) +
+            _ed_tag_int(0x24, 1) + _ed_tag_int(0x25, 2) +
+            _ed_tag_int(0x27, 3 | 128))
+    rest = b'\x01\x01\x01' + struct.pack('<I', 7) + tags
+    return b'\xc5' + struct.pack('<I', len(rest)) + rest
+
+
+class _EdSocket:
+    def __init__(self, sock):
+        self.s = sock
+        self.buf = b''
+
+    def send(self, data):
+        self.s.sendall(data)
+
+    def recv_pkt(self, timeout):
+        self.s.settimeout(timeout)
+        while True:
+            while len(self.buf) >= 6:
+                ln = struct.unpack('<I', self.buf[1:5])[0]
+                if ln < 1 or ln > 0x1000000:
+                    raise ValueError('bad ed2k frame')
+                if len(self.buf) < 5 + ln:
+                    break
+                proto = self.buf[0]
+                op = self.buf[5]
+                pl = self.buf[6:5 + ln]
+                self.buf = self.buf[5 + ln:]
+                return proto, op, pl
+            d = self.s.recv(65536)
+            if not d:
+                raise EOFError
+            self.buf += d
+
+
+def ed2k_load_servers(verbose=False):
+    """取 server.met，解析服务器列表 (ip, port)。"""
+    try:
+        req = urllib.request.Request(ED2K_SERVERLIST, headers={'User-Agent': 'okwebview'})
+        data = urllib.request.urlopen(req, timeout=15).read()
+    except Exception as e:
+        if verbose:
+            print('  server.met 拉取失败: %s' % e)
+        return []
+    if len(data) < 5:
+        return []
+    n = struct.unpack('<I', data[1:5])[0]
+    p = 5
+    out = []
+    for _ in range(min(n, 400)):
+        if p + 10 > len(data):
+            break
+        ip = socket.inet_ntoa(data[p:p + 4])
+        port = struct.unpack('<H', data[p + 4:p + 6])[0]
+        tc = struct.unpack('<I', data[p + 6:p + 10])[0]
+        p += 10
+        q = p
+        try:
+            for _ in range(tc):
+                t = data[q]; q += 1
+                if t == 0x02:
+                    nl = struct.unpack('<H', data[q:q + 2])[0]; q += 2 + nl
+                    vl = struct.unpack('<H', data[q:q + 2])[0]; q += 2 + vl
+                elif t == 0x03:
+                    nl = struct.unpack('<H', data[q:q + 2])[0]; q += 2 + nl + 4
+                else:
+                    raise ValueError('tag %02x' % t)
+        except Exception:
+            break
+        p = q
+        if 0 < port < 65536:
+            out.append((ip, port))
+    return out
+
+
+def ed2k_find_sources(servers, fhash, fsize, want=40, timeout=8, verbose=False):
+    """逐个登录服务器取源，返回 [(ip, port)]"""
+    seen = set()
+    out = []
+    hbytes = bytes.fromhex(fhash)
+    for ip, port in servers[:40]:
+        if len(out) >= want:
+            break
+        try:
+            s = socket.create_connection((ip, port), timeout)
+            s.settimeout(timeout)
+            ed = _EdSocket(s)
+            tags = (_ed_tag_str(0x01, b'okwebview') + _ed_tag_int(0x11, 0x3c) +
+                    _ed_tag_int(0x20, 0x011d) + _ed_tag_int(0x0f, 4662) +
+                    _ed_tag_int(0xf9, 0) + _ed_tag_int(0xfb, 60 << 10))
+            ed.send(_ed_pkt(0x01, os.urandom(16) + struct.pack('<I', 0x11223344) +
+                            struct.pack('<H', 4662) + struct.pack('<I', 6) + tags))
+            got_id = False
+            for _ in range(12):
+                proto, op, pl = ed.recv_pkt(timeout)
+                if op == 0x40 and proto == 0xe3:
+                    got_id = True
+                    break
+            if not got_id:
+                s.close()
+                continue
+            ed.send(_ed_pkt(0x19, hbytes + struct.pack('<I', fsize)))
+            t0 = time.time()
+            while time.time() - t0 < timeout:
+                proto, op, pl = ed.recv_pkt(max(1, timeout - 1))
+                if proto != 0xe3 or op != 0x42 or len(pl) < 17:
+                    continue
+                if pl[:16] != hbytes:
+                    continue
+                cnt = pl[16]
+                p = 17
+                for _ in range(cnt):
+                    if p + 6 > len(pl):
+                        break
+                    a = socket.inet_ntoa(pl[p:p + 4])
+                    pt = struct.unpack('<H', pl[p + 4:p + 6])[0]
+                    p += 6
+                    if a in ('0.0.0.0',) or pt == 0:
+                        continue
+                    if (a, pt) in seen:
+                        continue
+                    seen.add((a, pt))
+                    out.append((a, pt))
+                break
+            s.close()
+            if verbose:
+                print('  %s:%d 源 %d 个' % (ip, port, len(out)))
+        except Exception as e:
+            if verbose:
+                print('  %s:%d %s' % (ip, port, e))
+            continue
+    return out
+
+
+class _EdPeer:
+    def __init__(self, ip, port, fhash, fsize, out, lock, verbose=False):
+        self.ip, self.port = ip, port
+        self.hb = bytes.fromhex(fhash)
+        self.fhash, self.fsize = fhash, fsize
+        self.out, self.lock = out, lock
+        self.v = verbose
+        self.sock = None
+        self.ed = None
+        self.have_parts = None
+        self.bitfield = None
+
+    def connect(self, timeout=8):
+        s = socket.create_connection((self.ip, self.port), timeout)
+        self.sock = s
+        self.ed = _EdSocket(s)
+        self.ed.send(_ed_hello())
+        self.ed.send(_ed_muleinfo())
+        got_hello = False
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            proto, op, pl = self.ed.recv_pkt(max(1, timeout - 1))
+            if proto == 0xe3 and op == 0x4c:
+                got_hello = True
+                break
+            if proto == 0xe3 and op in (0x48, 0x4e):
+                raise ValueError('refused')
+        if not got_hello:
+            raise ValueError('no hello answer')
+        self.ed.send(_ed_pkt(0x58, self.hb))
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            proto, op, pl = self.ed.recv_pkt(max(1, timeout - 1))
+            if proto != 0xe3:
+                continue
+            if op == 0x59:
+                break
+            if op == 0x48:
+                raise ValueError('no such file')
+        else:
+            raise ValueError('no file answer')
+        self.ed.send(_ed_pkt(0x4f, self.hb))
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            proto, op, pl = self.ed.recv_pkt(max(1, timeout - 1))
+            if proto != 0xe3:
+                continue
+            if op == 0x50:
+                try:
+                    cnt = struct.unpack('<H', pl[16:18])[0]
+                    if cnt:
+                        self.bitfield = pl[18:18 + (cnt + 7) // 8]
+                except Exception:
+                    self.bitfield = None
+                break
+            if op == 0x48:
+                raise ValueError('no such file')
+        else:
+            raise ValueError('no file status')
+        if self.fsize > ED2K_TSIZE:
+            self.ed.send(_ed_pkt(0x51, self.hb))
+            t0 = time.time()
+            while time.time() - t0 < timeout:
+                proto, op, pl = self.ed.recv_pkt(max(1, timeout - 1))
+                if proto == 0xe3 and op == 0x52 and len(pl) >= 2:
+                    n = struct.unpack('<H', pl[:2])[0]
+                    hs = []
+                    for i in range(n):
+                        hs.append(pl[2 + i * 16:2 + (i + 1) * 16])
+                    self.have_parts = hs
+                    break
+            if self.have_parts is None:
+                raise ValueError('no hashset')
+        self.ed.send(_ed_pkt(0x54, self.hb))
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            proto, op, pl = self.ed.recv_pkt(max(1, timeout - 1))
+            if proto == 0xe3 and op == 0x55:
+                return True
+            if proto == 0xe3 and op in (0x5c, 0x4e, 0x57):
+                raise ValueError('queued')
+            if proto == 0xc5 and op in (0x60,):
+                if len(pl) >= 2 and struct.unpack('<H', pl[:2])[0] > 0:
+                    raise ValueError('queued')
+        raise ValueError('no slot')
+
+    def has_part(self, pi):
+        if not self.bitfield:
+            return True
+        byte = pi // 8
+        if byte >= len(self.bitfield):
+            return False
+        return bool(self.bitfield[byte] & (1 << (7 - pi % 8)))
+
+    def send_request(self, blocks):
+        for i in range(0, len(blocks), 3):
+            grp = blocks[i:i + 3]
+            st = [b[0] for b in grp] + [0] * (3 - len(grp))
+            en = [b[1] for b in grp] + [0] * (3 - len(grp))
+            self.ed.send(_ed_pkt(0x47, self.hb +
+                                b''.join(struct.pack('<I', x) for x in st) +
+                                b''.join(struct.pack('<I', x) for x in en)))
+
+    def drain(self, seconds):
+        got = {}
+        t0 = time.time()
+        while time.time() - t0 < seconds:
+            try:
+                proto, op, pl = self.ed.recv_pkt(max(0.5, seconds - (time.time() - t0)))
+            except Exception:
+                break
+            if proto != 0xe3:
+                continue
+            if op == 0x46 and len(pl) >= 24:
+                a = struct.unpack('<I', pl[16:20])[0]
+                b = struct.unpack('<I', pl[20:24])[0]
+                if b > a:
+                    got[(a, b)] = pl[24:]
+        return got
+
+    def request_batch(self, blocks, timeout=12):
+        """一次发多个 REQUESTPARTS 包（每包最多 3 块），收齐返回。"""
+        for i in range(0, len(blocks), 3):
+            grp = blocks[i:i + 3]
+            st = [b[0] for b in grp] + [0] * (3 - len(grp))
+            en = [b[1] for b in grp] + [0] * (3 - len(grp))
+            self.ed.send(_ed_pkt(0x47, self.hb +
+                                b''.join(struct.pack('<I', x) for x in st) +
+                                b''.join(struct.pack('<I', x) for x in en)))
+        got = {}
+        total = sum(b - a for a, b in blocks)
+        t0 = time.time()
+        while time.time() - t0 < timeout and sum(b - a for (a, b) in got) < total:
+            proto, op, pl = self.ed.recv_pkt(max(1, timeout - 2))
+            if proto != 0xe3:
+                if proto == 0xc5:
+                    break
+                continue
+            if op == 0x46 and len(pl) >= 24:
+                a = struct.unpack('<I', pl[16:20])[0]
+                b = struct.unpack('<I', pl[20:24])[0]
+                got[(a, b)] = pl[24:]
+        return got
+
+    def request(self, blocks, timeout=12):
+        """blocks: [(start,end)] 最多 3 个；读回数据并写盘"""
+        st = [b[0] for b in blocks] + [0] * (3 - len(blocks))
+        en = [b[1] for b in blocks] + [0] * (3 - len(blocks))
+        req = self.hb + b''.join(struct.pack('<I', x) for x in st) + \
+            b''.join(struct.pack('<I', x) for x in en)
+        self.ed.send(_ed_pkt(0x47, req))
+        got = {}
+        t0 = time.time()
+        while time.time() - t0 < timeout and len(got) < len(blocks):
+            proto, op, pl = self.ed.recv_pkt(max(1, timeout - 1))
+            if proto == 0xc5:
+                return got
+            if proto != 0xe3:
+                continue
+            if op == 0x46 and len(pl) >= 24:
+                a = struct.unpack('<I', pl[16:20])[0]
+                b = struct.unpack('<I', pl[20:24])[0]
+                chunk = pl[24:]
+                got[(a, b)] = chunk
+        return got
+
+
+
+def run_ed2k(link, out=None, threads=4, timeout=10, verbose=False,
+             server_list=None, peers_extra=None):
+    """ed2k:// 下载：服务器找源、并发握手筛选可用 peer，再按块多线程拉取。"""
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except Exception:
+        pass
+    name, size, fhash = ed2k_parse(link)
+    path = os.path.join(out, name) if out and os.path.isdir(out) else (out or name)
+    print('ed2k 文件: %s  %d 字节  %s' % (name, size, fhash))
+    if os.path.exists(path) and os.path.getsize(path) == size:
+        if ed2k_hash_file(path)[0] == fhash:
+            print('已存在且校验通过: %s' % path)
+            return True
+    nparts = max(1, (size + ED2K_TSIZE - 1) // ED2K_TSIZE)
+
+    servers = [] if peers_extra else ed2k_load_servers(verbose)
+    if server_list:
+        servers = list(server_list) + servers
+    print('服务器 %d 个，找源中...' % len(servers))
+    sources = list(peers_extra or []) + ed2k_find_sources(
+        servers, fhash, size, want=max(20, threads * 10),
+        timeout=timeout, verbose=verbose)
+
+    def _ok_src(x):
+        ip, port = x
+        try:
+            a, b, c, d = [int(v) for v in ip.split('.')]
+        except Exception:
+            return False
+        if (a, b, c, d) == (127, 0, 0, 1):
+            return True
+        if a == 0 or a >= 240 or a == 127 or (a == 169 and b == 254):
+            return False
+        if a <= 15 or 224 <= a <= 239:
+            return False
+        if b == 0 and c == 0:
+            return False
+        if not (0 < port < 65536):
+            return False
+        return True
+    sources = [x for x in sources if _ok_src(x)]
+    print('可用源地址 %d 个' % len(sources))
+    if not sources:
+        print('没找到源（该文件可能没被服务器收录，或所有源都离线）')
+        return False
+
+    if not os.path.exists(path) or os.path.getsize(path) != size:
+        with open(path, 'wb') as f:
+            f.truncate(size)
+    f = open(path, 'r+b')
+
+    missing = []
+    for pi in range(nparts):
+        base = pi * ED2K_TSIZE
+        plen = min(ED2K_TSIZE, size - base)
+        for off in range(0, plen, ED2K_BSIZE):
+            missing.append((pi, base + off, base + min(off + ED2K_BSIZE, plen)))
+    holding = [dict() for _ in range(nparts)]
+    part_hashes = [None] * nparts
+    lock = threading.Lock()
+    stats = {'bytes': 0}
+    t0 = time.time()
+
+    # 阶段一：并发握手，筛出能立即给槽的 peer
+    src_q = list(sources)
+    q_lock = threading.Lock()
+    ready = []
+    ready_lock = threading.Lock()
+    stop_probe = threading.Event()
+    stop_dl = threading.Event()
+
+    def probe():
+        while not stop_probe.is_set():
+            with q_lock:
+                if not src_q:
+                    return
+                ip, port = src_q.pop(0)
+            with ready_lock:
+                if len(ready) >= max(threads, 6):
+                    stop_probe.set()
+                    return
+            edp = _EdPeer(ip, port, fhash, size, None, lock, verbose)
+            try:
+                edp.connect(timeout)
+            except Exception as e:
+                if verbose:
+                    print('  %s:%d 不可用: %s' % (ip, port, e))
+                try:
+                    edp.sock.close()
+                except Exception:
+                    pass
+                continue
+            try:
+                probe_block = (0, min(ED2K_BSIZE, size))
+                if not edp.request([probe_block], max(6, timeout)):
+                    raise ValueError('试拉无数据')
+            except Exception as e:
+                if verbose:
+                    print('  %s:%d 试拉失败: %s' % (ip, port, e))
+                try:
+                    edp.sock.close()
+                except Exception:
+                    pass
+                continue
+            if not any(edp.has_part(i) for i in range(nparts)):
+                if verbose:
+                    print('  %s:%d 无所需分片，跳过' % (ip, port))
+                try:
+                    edp.sock.close()
+                except Exception:
+                    pass
+                continue
+            with ready_lock:
+                ready.append(edp)
+            if verbose:
+                print('  %s:%d 就绪 (%.1fs)' % (ip, port, time.time() - t0))
+
+    probe_threads = [threading.Thread(target=probe, daemon=True)
+                     for _ in range(min(len(sources), max(4, threads * 2)))]
+    for th in probe_threads:
+        th.start()
+    while any(t.is_alive() for t in probe_threads):
+        time.sleep(1)
+    stop_probe.set()
+    print('可用 peer %d 个' % len(ready))
+    if not ready:
+        f.close()
+        print('全部源握手失败（多半均已离线或拒绝服务）')
+        return False
+    for edp in ready:
+        for i, h in enumerate(edp.have_parts or []):
+            if i < nparts and part_hashes[i] is None:
+                part_hashes[i] = h
+
+    cov = []
+    for pi in range(nparts):
+        plen = min(ED2K_TSIZE, size - pi * ED2K_TSIZE)
+        cov.append(bytearray((plen + 1023) // 1024))
+
+    # 续传：已有数据的分片先用 hashset 校验，通过则跳过
+    for pi in range(nparts):
+        ph = part_hashes[pi]
+        if not ph:
+            continue
+        base = pi * ED2K_TSIZE
+        plen = min(ED2K_TSIZE, size - base)
+        try:
+            with open(path, 'rb') as rf:
+                rf.seek(base)
+                buf = rf.read(plen)
+        except Exception:
+            continue
+        if len(buf) == plen and _md4(buf) == ph:
+            for k in range(len(cov[pi])):
+                cov[pi][k] = 1
+            stats['bytes'] += plen
+            if verbose:
+                print('  分片 %d 已存在且校验通过，跳过' % (pi + 1))
+
+    # 阶段二：每个 peer 一个线程，从窗口队列取活
+    # 进度按 1KB 粒度记录（eMule 每包可能小于请求区间）
+    claimed_parts = [False] * nparts
+    block_lock = threading.Lock()
+
+    def first_missing(pi):
+        c = cov[pi]
+        for k in range(len(c)):
+            if not c[k]:
+                return k * 1024
+        return -1
+
+    def part_complete(pi):
+        return first_missing(pi) < 0
+
+    def mark(pi, a, length):
+        base = pi * ED2K_TSIZE
+        s0 = (a - base) // 1024
+        s1 = (a - base + length + 1023) // 1024
+        c = cov[pi]
+        new_bytes = 0
+        for k in range(s0, min(s1, len(c))):
+            if not c[k]:
+                c[k] = 1
+                new_bytes += min(1024, (len(c) - k) * 1024 if k == len(c) - 1 else 1024)
+        return new_bytes
+
+    def covered_bytes():
+        return sum(sum(c) * 1024 for c in cov)
+
+    windows = []
+    for pi in range(nparts):
+        plen = min(ED2K_TSIZE, size - pi * ED2K_TSIZE)
+        for off in range(0, plen, 552960):
+            windows.append([pi, off, min(off + 552960, plen)])
+    win_lock = threading.Lock()
+
+    def first_missing_in(pi, off, end):
+        base = pi * ED2K_TSIZE
+        c = cov[pi]
+        k = off // 1024
+        kend = end // 1024
+        while k < kend:
+            if not c[k]:
+                return k * 1024
+            k += 1
+        return -1
+
+    def worker(edp):
+        allowed = [edp.has_part(i) for i in range(nparts)]
+        while not stop_dl.is_set():
+            with win_lock:
+                w = None
+                for item in windows:
+                    if allowed[item[0]] and first_missing_in(*item) >= 0:
+                        w = item
+                        windows.remove(item)
+                        break
+            if w is None:
+                return
+            pi, woff, wend = w
+            base = pi * ED2K_TSIZE
+            idle = 0
+            try:
+                while not stop_dl.is_set():
+                    off = first_missing_in(pi, woff, wend)
+                    if off < 0:
+                        break
+                    end = min(off + 552960, wend)
+                    edp.send_request([(base + off, base + end)])
+                    got = edp.drain(3)
+                    if not got:
+                        idle += 1
+                        if idle >= 3:
+                            break
+                        continue
+                    idle = 0
+                    added = 0
+                    with lock:
+                        for (a, b), data in got.items():
+                            if a < base or a >= base + plen_of(pi) or len(data) != b - a:
+                                continue
+                            f.seek(a)
+                            f.write(data)
+                            added += mark(pi, a, len(data))
+                        stats['bytes'] += added
+            except Exception as e:
+                if verbose:
+                    print('  %s:%d 断开: %s' % (edp.ip, edp.port, e))
+            finally:
+                with win_lock:
+                    if first_missing_in(pi, woff, wend) >= 0:
+                        windows.append([pi, woff, wend])
+
+    def plen_of(pi):
+        return min(ED2K_TSIZE, size - pi * ED2K_TSIZE)
+
+    dl_threads = [threading.Thread(target=worker, args=(p,), daemon=True)
+                  for p in ready]
+    for th in dl_threads:
+        th.start()
+    last = 0
+    while any(t.is_alive() for t in dl_threads):
+        time.sleep(1)
+        with lock:
+            b = stats['bytes']
+        if time.time() - last >= 2:
+            last = time.time()
+            print('  %.1f%%  %.0f KB  %.1f KB/s' % (
+                100.0 * b / size, b / 1024.0,
+                b / 1024.0 / max(1.0, time.time() - t0)))
+    stop_dl.set()
+    for th in dl_threads:
+        th.join()
+    f.flush()
+    f.close()
+
+    missing_parts = [i + 1 for i in range(nparts) if not part_complete(i)]
+    if missing_parts:
+        print('未完成分片: %s' % ','.join(map(str, missing_parts)))
+        return False
+
+    bad = []
+    for pi in range(nparts):
+        ph = part_hashes[pi]
+        if ph is None:
+            continue
+        base = pi * ED2K_TSIZE
+        plen = min(ED2K_TSIZE, size - base)
+        with open(path, 'rb') as rf:
+            rf.seek(base)
+            buf = rf.read(plen)
+        if len(buf) != plen or _md4(buf) != ph:
+            bad.append(pi + 1)
+    if bad:
+        print('分片校验失败: %s' % ','.join(map(str, bad)))
+        return False
+    ok_hash, _, _ = ed2k_hash_file(path)
+    if ok_hash != fhash:
+        print('ed2k 哈希校验失败: %s != %s' % (ok_hash, fhash))
+        return False
+    print('完成: %s (%d 字节) 校验通过 %s  %.0f KB/s' % (
+        path, size, ok_hash, size / 1024.0 / max(1.0, time.time() - t0)))
+    return True
+
+
+def is_torrent(target):
+    low = target.lower()
+    return low.endswith('.torrent') or low.startswith('magnet:')
+
+
+def run_bt(source, out_dir='.', threads=6, insecure=False, limit_pieces=0,
+           peers_extra=None, use_dht=True, seed_secs=0):
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except Exception:
+        pass
+    """source 可以是本地 .torrent 路径、http(s) 上的 .torrent URL。"""
+    data = None
+    if source.lower().endswith('.torrent') and not source.startswith(('http', 'ftp')):
+        with open(source, 'rb') as f:
+            data = f.read()
+    elif source.startswith(('http://', 'https://')):
+        opener = (urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=ssl._create_unverified_context()))
+            if insecure else urllib.request.build_opener())
+        resp = opener.open(source, timeout=30)
+        data = resp.read()
+        resp.close()
+    elif source.startswith('magnet:'):
+        data = source
+    else:
+        raise BTError('无法识别的 torrent 来源: %s' % source)
+    client = BTClient(data, out_dir=out_dir, threads=threads,
+                      insecure=insecure, limit_pieces=limit_pieces or None,
+                      peers_extra=peers_extra, use_dht=use_dht,
+                      seed_secs=seed_secs)
+    client.download()
+    return 0
+
+
+def download(url, output=None, threads=4, insecure=False):
+    return Downloader(url, output, threads=threads, insecure=insecure).run()
+
+
+# =========================================================
+# BitTorrent（纯标准库：.torrent + tracker + 直连对等 + webseed）
+# =========================================================
+
+import collections
+import random
+import struct
+
+
+class BTError(Exception):
+    pass
+
+
+def bdecode(data, _depth=0):
+    """最小 bencode 解码器，返回 (值, 消费字节数)。"""
+    if isinstance(data, str):
+        data = data.encode('latin-1')
+
+    def parse(i, depth):
+        if depth > 64:
+            raise BTError('bencode 嵌套过深')
+        c = data[i:i + 1]
+        if c == b'i':
+            j = data.index(b'e', i)
+            return int(data[i + 1:j]), j + 1
+        if c == b'l':
+            i += 1
+            out = []
+            while data[i:i + 1] != b'e':
+                v, i = parse(i, depth + 1)
+                out.append(v)
+            return out, i + 1
+        if c == b'd':
+            i += 1
+            out = {}
+            while data[i:i + 1] != b'e':
+                k, i = parse(i, depth + 1)
+                v, i = parse(i, depth + 1)
+                out[k] = v
+            return out, i + 1
+        if c.isdigit():
+            j = data.index(b':', i)
+            n = int(data[i:j])
+            return data[j + 1:j + 1 + n], j + 1 + n
+        raise BTError('不是 bencode 数据: %r' % data[i:i + 20])
+
+    return parse(0, _depth)
+
+
+def bencode(obj):
+    if isinstance(obj, bool):
+        raise BTError('bencode 不支持 bool')
+    if isinstance(obj, int):
+        return b'i%de' % obj
+    if isinstance(obj, bytes):
+        return b'%d:%s' % (len(obj), obj)
+    if isinstance(obj, str):
+        return bencode(obj.encode())
+    if isinstance(obj, (list, tuple)):
+        return b'l' + b''.join(bencode(x) for x in obj) + b'e'
+    if isinstance(obj, dict):
+        out = b''
+        for k in sorted(obj.keys(), key=lambda x: x if isinstance(x, bytes) else str(x).encode()):
+            out += bencode(k) + bencode(obj[k])
+        return b'd' + out + b'e'
+    raise BTError('无法 bencode 的类型 %r' % type(obj))
+
+
+def _bt_exact(sock, n):
+    buf = b''
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise BTError('对端断开')
+        buf += chunk
+    return buf
+
+
+def _bt_msg(sock, op, payload=b''):
+    return struct.pack('>I', len(payload) + 1) + bytes([op]) + payload
+
+
+def _bt_read(sock, timeout):
+    """读一条消息，返回 (消息号, 载荷)；keepalive 为 (None, b'')。"""
+    sock.settimeout(timeout)
+    ln = struct.unpack('>I', _bt_exact(sock, 4))[0]
+    if ln == 0:
+        return None, b''
+    if ln > 1024 * 1024:
+        raise BTError('消息过大')
+    body = _bt_exact(sock, ln)
+    return body[0], body[1:]
+
+
+# ------------------------------------------------------------
+# DHT（BEP 5）：纯标准库实现的精简 Kademlia
+# -----------------------------------------------------------
+DHT_BOOTSTRAP = [('router.bittorrent.com', 6881),
+                 ('dht.transmissionbt.com', 6881),
+                 ('router.utorrent.com', 6881)]
+
+
+def _xor_dist(a, b):
+    return int.from_bytes(bytes(x ^ y for x, y in zip(a, b)), 'big')
+
+
+def _pack_nodes(nodes, af=4):
+    buf = b''
+    for nid, (ip, port) in nodes[:8]:
+        try:
+            ipb = socket.inet_pton(socket.AF_INET6 if af == 6 else socket.AF_INET, ip)
+        except OSError:
+            continue
+        buf += nid + ipb + struct.pack('>H', port)
+    return buf
+
+
+def _unpack_nodes(raw, af=4):
+    step = 38 if af == 6 else 26
+    fam = socket.AF_INET6 if af == 6 else socket.AF_INET
+    out = []
+    for i in range(0, len(raw) - step + 1, step):
+        nid = raw[i:i + 20]
+        ip = socket.inet_ntop(fam, raw[i + 20:i + 20 + (16 if af == 6 else 4)])
+        port = struct.unpack('>H', raw[i + step - 2:i + step])[0]
+        if port:
+            out.append((nid, (ip, port)))
+    return out
+
+
+def _unpack_peers6(raw):
+    out = []
+    for i in range(0, len(raw) - 17, 18):
+        ip = socket.inet_ntop(socket.AF_INET6, raw[i:i + 16])
+        port = struct.unpack('>H', raw[i + 16:i + 18])[0]
+        if port:
+            out.append((ip, port))
+    return out
+
+
+def _unpack_peers(raw):
+    out = []
+    for i in range(0, len(raw) - 5, 6):
+        ip = socket.inet_ntoa(raw[i:i + 4])
+        port = struct.unpack('>H', raw[i + 4:i + 6])[0]
+        if port:
+            out.append((ip, port))
+    return out
+
+
+class DHTNode(object):
+    """UDP DHT 节点：bootstrap、find_node、get_peers、announce_peer、被动应答。"""
+
+    def __init__(self, port=6881, bt_port=None, verbose=False, family=4):
+        self.family = family
+        self.id = os.urandom(20)
+        self.bt_port = bt_port or port
+        self.verbose = verbose
+        self.nodes = {}          # nid -> [ip, port, last_seen]
+        self.extra6 = []         # v4 节点返回的 nodes6，喂给 v6 实例
+        self.peers = {}          # infohash -> set(addr) 自己收到的 announce
+        self.tokens = {}         # token -> (addr, infohash)
+        self.lock = threading.Lock()
+        self.pending = {}        # tid -> [Event, response]
+        self._tid = 0
+        self._seq = 0
+        self.closed = False
+        af = socket.AF_INET6 if family == 6 else socket.AF_INET
+        anyaddr = '::' if family == 6 else '0.0.0.0'
+        self.sock = socket.socket(af, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            self.sock.bind((anyaddr, port))
+        except OSError:
+            self.sock.bind((anyaddr, 0))
+        self.port = self.sock.getsockname()[1]
+        self.sock.settimeout(0.3)
+        self._thread = threading.Thread(target=self._loop)
+        self._thread.daemon = True
+        self._thread.start()
+
+    # ---- 底层收发 ----
+    def _next_tid(self):
+        self._seq += 1
+        return struct.pack('>H', self._seq & 0xffff)
+
+    def _send(self, msg, addr):
+        try:
+            self.sock.sendto(bencode(msg), addr)
+        except OSError:
+            pass
+
+    def call(self, addr, q, args, timeout=4):
+        tid = self._next_tid()
+        ev = threading.Event()
+        with self.lock:
+            self.pending[tid] = [ev, None]
+        msg = {b't': tid, b'y': b'q', b'q': q.encode(), b'a': args}
+        self._send(msg, addr)
+        ev.wait(timeout)
+        with self.lock:
+            item = self.pending.pop(tid, None)
+        if item and item[1] is not None:
+            r = item[1]
+            if r.get(b'y') == b'r':
+                return r.get(b'r') or {}
+        return None
+
+    def _token(self, ip):
+        return hashlib.sha1(ip.encode() + b'okwebview-dht').digest()[:8]
+
+    def _loop(self):
+        while not self.closed:
+            try:
+                data, addr = self.sock.recvfrom(65536)
+            except socket.timeout:
+                continue
+            except OSError:
+                if self.closed:
+                    return
+                continue
+            try:
+                msg, _ = bdecode(data)
+            except Exception:
+                continue
+            if not isinstance(msg, dict):
+                continue
+            y = msg.get(b'y')
+            if y == b'r':
+                with self.lock:
+                    item = self.pending.get(msg.get(b't'))
+                if item:
+                    item[1] = msg
+                    item[0].set()
+                self._add_node(addr, msg.get(b'r', {}).get(b'id'))
+            elif y == b'q':
+                try:
+                    self._answer(msg, addr)
+                except Exception:
+                    pass
+
+    def _add_node(self, addr, nid):
+        if not nid or len(nid) != 20 or addr[0] in ('0.0.0.0', '::'):
+            return
+        if (self.family == 6) != (':' in addr[0]):
+            return
+        import time
+        with self.lock:
+            if len(self.nodes) > 600:
+                oldest = min(self.nodes.items(), key=lambda kv: kv[1][2])
+                self.nodes.pop(oldest[0], None)
+            self.nodes[nid] = [addr[0], addr[1], time.time()]
+
+    def _answer(self, msg, addr):
+        import time
+        q = msg.get(b'q')
+        a = msg.get(b'a') or {}
+        tid = msg.get(b't', b'')
+        r = {b'id': self.id}
+        if q == b'ping':
+            pass
+        elif q == b'find_node':
+            tgt = a.get(b'target') or self.id
+            r[b'nodes' if self.family == 4 else b'nodes6'] = _pack_nodes(
+                self._closest(tgt), self.family)
+        elif q == b'get_peers':
+            ih = a.get(b'info_hash') or b''
+            r[b'token'] = self._token(addr[0])
+            with self.lock:
+                vals = self.peers.get(ih)
+            if vals:
+                packed = []
+                for ip, prt in list(vals)[:50]:
+                    fam = socket.AF_INET6 if ':' in ip else socket.AF_INET
+                    try:
+                        packed.append(socket.inet_pton(fam, ip) + struct.pack('>H', prt))
+                    except OSError:
+                        continue
+                r[b'values'] = packed
+            else:
+                r[b'nodes' if self.family == 4 else b'nodes6'] = _pack_nodes(
+                    self._closest(ih), self.family)
+            self.tokens[r[b'token']] = (addr[0], ih)
+        elif q == b'announce_peer':
+            ih = a.get(b'info_hash') or b''
+            port = a.get(b'port') or 0
+            if a.get(b'implied_port'):
+                port = addr[1]
+            with self.lock:
+                if ih and port and len(self.peers.get(ih, ())) < 200:
+                    self.peers.setdefault(ih, set()).add((addr[0], int(port)))
+            r[b'id'] = self.id
+        else:
+            return
+        self._send({b't': tid, b'y': b'r', b'r': r}, addr)
+
+    def _closest(self, target, limit=8):
+        with self.lock:
+            items = list(self.nodes.items())
+        items.sort(key=lambda kv: _xor_dist(kv[0], target))
+        return [(nid, (v[0], v[1])) for nid, v in items[:limit]]
+
+    # ---- 对外 ----
+    def bootstrap(self, timeout=12):
+        import time
+        for host, port in DHT_BOOTSTRAP:
+            try:
+                if self.family == 6:
+                    addr = socket.getaddrinfo(host, port, socket.AF_INET6,
+                                              socket.SOCK_DGRAM)[0][4][:2]
+                else:
+                    addr = (socket.gethostbyname(host), port)
+            except OSError:
+                continue
+            r = self.call(addr, 'find_node',
+                          {b'id': self.id, b'target': self.id, b'want': [b'n4', b'n6']},
+                          timeout=timeout)
+            if r:
+                self._add_node(addr, r.get(b'id'))
+                for nid, a in _unpack_nodes(r.get(b'nodes', b'')):
+                    self._add_node(a, nid)
+                if self.family == 4:
+                    self.extra6.extend(_unpack_nodes(r.get(b'nodes6', b''), 6))
+        if self.verbose:
+            print('  DHT 引导完成，节点 %d 个' % len(self.nodes))
+        return len(self.nodes)
+
+    def seed_nodes(self, pairs):
+        n = 0
+        for nid, a in pairs:
+            if self.family == 6 and ':' not in a[0]:
+                continue
+            self._add_node(a, nid)
+            n += 1
+        return n
+
+    def get_peers(self, infohash, timeout=30, want=60):
+        """迭代查找 infohash 的 peer，返回 (addr 集合, 可 announce 的 token 列表)。"""
+        import time
+        deadline = time.time() + timeout
+        seen = set()
+        found = set()
+        tokens = []
+        with self.lock:
+            pool = [(nid, (v[0], v[1]), v[2]) for nid, v in self.nodes.items()]
+        pool.sort(key=lambda x: _xor_dist(x[0], infohash))
+        attempts = 0
+        while pool and time.time() < deadline and attempts < 60:
+            batch = []
+            for item in pool:
+                if item[1] in seen:
+                    continue
+                seen.add(item[1])
+                batch.append(item)
+                if len(batch) >= 6:
+                    break
+            pool = [x for x in pool if x[1] not in seen]
+            if not batch:
+                break
+            results = [None] * len(batch)
+
+            def one(i, addr):
+                results[i] = self.call(addr, 'get_peers',
+                                       {b'id': self.id, b'info_hash': infohash,
+                                        b'want': [b'n4', b'n6']},
+                                       timeout=min(4, max(1, deadline - time.time())))
+
+            import threading as _th
+            threads = [_th.Thread(target=one, args=(i, a[1])) for i, a in enumerate(batch)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(max(1, deadline - time.time()))
+            for i, item in enumerate(batch):
+                attempts += 1
+                r = results[i]
+                if not r:
+                    continue
+                self._add_node(item[1], r.get(b'id'))
+                vals = r.get(b'values')
+                if isinstance(vals, bytes):
+                    vals = [vals]
+                if isinstance(vals, list):
+                    for v in vals:
+                        if not isinstance(v, bytes):
+                            continue
+                        if self.family == 6:
+                            found.update(_unpack_peers6(v))
+                        else:
+                            found.update(_unpack_peers(v))
+                if r.get(b'token'):
+                    tokens.append((item[1], r[b'token']))
+                for nid, a in _unpack_nodes(r.get(b'nodes', b'')):
+                    self._add_node(a, nid)
+                    pool.append((nid, a, time.time()))
+                if self.family == 4:
+                    self.extra6.extend(_unpack_nodes(r.get(b'nodes6', b''), 6))
+            pool.sort(key=lambda x: _xor_dist(x[0], infohash))
+            if self.verbose and found:
+                print('  DHT 已找到 %d 个 peer' % len(found))
+        return found, tokens
+
+    def announce(self, infohash, tokens, port=None):
+        port = port or self.bt_port
+        ok = 0
+        for addr, token in tokens[:40]:
+            r = self.call(addr, 'announce_peer',
+                          {b'id': self.id, b'info_hash': infohash,
+                           b'port': port, b'token': token, b'implied_port': 1}, timeout=3)
+            if r:
+                ok += 1
+        if self.verbose:
+            print('  DHT announce 成功 %d/%d' % (ok, len(tokens[:40])))
+        return ok
+
+    def close(self):
+        self.closed = True
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class LSD(object):
+    """BEP 14 本地节点发现：UDP 组播广播 infohash。"""
+
+    GROUP = ('239.192.152.143', 6771)
+
+    def __init__(self, bt_port, infohash_hex, verbose=False):
+        self.bt_port = bt_port
+        self.ih = infohash_hex
+        self.verbose = verbose
+        self.cb = None
+        self.closed = False
+        self.sock = None
+
+    def start(self, cb):
+        self.cb = cb
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(('0.0.0.0', 6771))
+            mreq = struct.pack('4s4s', socket.inet_aton(self.GROUP[0]),
+                               socket.inet_aton('0.0.0.0'))
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+            sock.settimeout(0.5)
+        except OSError as e:
+            if self.verbose:
+                print('  LSD 不可用: %s' % e)
+            return False
+        self.sock = sock
+        self._announce()
+        t = threading.Thread(target=self._loop)
+        t.daemon = True
+        t.start()
+        if self.verbose:
+            print('  LSD 已启动（239.192.152.143:6771）')
+        return True
+
+    def _announce(self):
+        msg = ('BT-SEARCH * HTTP/1.1\r\nHost: 239.192.152.143:6771\r\n'
+               'Port: %d\r\nInfohash: %s\r\ncookie: %s\r\n\r\n'
+               % (self.bt_port, self.ih, os.urandom(4).hex()))
+        for dest in (self.GROUP, ('127.0.0.1', 6771)):
+            try:
+                self.sock.sendto(msg.encode(), dest)
+            except OSError:
+                pass
+
+    def _loop(self):
+        while not self.closed:
+            try:
+                data, addr = self.sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            txt = data.decode('latin-1')
+            if not txt.startswith('BT-SEARCH'):
+                continue
+            port, ih = 0, ''
+            for line in txt.split('\r\n')[1:]:
+                if ':' not in line:
+                    continue
+                k, v = line.split(':', 1)
+                k, v = k.strip().lower(), v.strip()
+                if k == 'port':
+                    port = int(v) if v.isdigit() else 0
+                elif k == 'infohash':
+                    ih = v.lower()
+            if ih == self.ih and port and self.cb:
+                self.cb((addr[0], port))
+                msg = ('BT-SEARCH * HTTP/1.1\r\nHost: 239.192.152.143:6771\r\n'
+                       'Port: %d\r\nInfohash: %s\r\n\r\n' % (self.bt_port, self.ih))
+                for dest in (self.GROUP, addr):
+                    try:
+                        self.sock.sendto(msg.encode(), dest)
+                    except OSError:
+                        pass
+
+    def close(self):
+        self.closed = True
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+
+class BTClient(object):
+    """单个 torrent 下载。tracker 拿 peer 列表，直连拉 piece，sha1 校验，webseed 兜底。"""
+
+    def __init__(self, source, out_dir='.', threads=6, timeout=30,
+                 limit_pieces=None, insecure=False, verbose=True, port=None,
+                 peers_extra=None, resume=True, use_dht=True, seed_secs=0):
+        self.out_dir = out_dir
+        self.threads = max(1, int(threads))
+        self.timeout = timeout
+        self.limit_pieces = limit_pieces
+        self.insecure = insecure
+        self.verbose = verbose
+        self.port = port or random.randint(6881, 6889)
+        self.peer_id = b'-OK0001-' + ''.join(
+            random.choice('0123456789abcdef') for _ in range(12)).encode()
+        self.done = 0
+        self.lock = threading.Lock()
+        self.wlock = threading.Lock()
+        self.queue = collections.deque()
+        self.resume = resume
+        self.peers_extra = list(peers_extra or [])
+        self.dead = set()
+        self._pid_seq = 0
+        self._dead_reset = 0
+        self.pfail = {}
+        self._rr = 0
+        self.peer_hits = 0
+        self.webseed_hits = 0
+        self.bad_hash = 0
+        self.errors = []
+        self._stop = False
+        self._ctx = ssl._create_unverified_context() if insecure else None
+        self.use_dht = use_dht
+        self.dht = []
+        data = source
+        if isinstance(source, str) and os.path.exists(source):
+            with open(source, 'rb') as f:
+                data = f.read()
+        if isinstance(data, str):
+            data = data.encode('latin-1')
+        self.magnet = False
+        self.info_raw = None
+        self.ext = {}
+        self.have = set()
+        self.peers = []
+        self._serve_sock = None
+        self.lsd = None
+        self.seed_secs = seed_secs
+        if data.strip()[:7].lower() == b'magnet:':
+            self._parse_magnet(data.decode('utf-8', 'replace'))
+        else:
+            self._load(data)
+
+    # ---------- 元数据 ----------
+    def _load(self, data, force_infohash=None):
+        meta, _ = bdecode(data)
+        if not isinstance(meta, dict) or b'info' not in meta:
+            raise BTError('缺少 info，不是有效 torrent')
+        info = meta[b'info']
+        self.info = info
+        self.meta = meta
+        self.name = info.get(b'name', b'download').decode('utf-8', 'replace')
+        self.piece_len = int(info[b'piece length'])
+        raw = info[b'pieces']
+        self.pieces = [raw[i:i + 20] for i in range(0, len(raw), 20)]
+        if not self.pieces:
+            raise BTError('pieces 为空')
+        self.n_pieces = len(self.pieces)
+        self.files = []
+        if b'files' in info:
+            off = 0
+            for f in info[b'files']:
+                parts = [p.decode('utf-8', 'replace') for p in f[b'path']]
+                rel = os.path.join(self.name, *(parts or ['part%d' % off]))
+                ln = int(f[b'length'])
+                self.files.append((rel, off, ln))
+                off += ln
+            self.total = off
+        else:
+            self.total = int(info[b'length'])
+            self.files.append((self.name, 0, self.total))
+        self.infohash = force_infohash or hashlib.sha1(bencode(info)).digest()
+        if self.info_raw is None:
+            self.info_raw = bencode(info)
+        self.announce_urls = []
+        meta_l = dict((k.lower(), v) for k, v in meta.items())
+        al = meta_l.get(b'announce-list')
+        if al:
+            for tier in al:
+                if isinstance(tier, list):
+                    self.announce_urls.extend(u.decode('utf-8', 'replace') for u in tier)
+                else:
+                    self.announce_urls.append(tier.decode('utf-8', 'replace'))
+        if meta_l.get(b'announce'):
+            self.announce_urls.insert(0, meta_l[b'announce'].decode('utf-8', 'replace'))
+
+    def piece_length(self, idx):
+        return min(self.piece_len, self.total - idx * self.piece_len)
+
+    # ---------- 磁力链接 ----------
+    def _parse_magnet(self, s):
+        self.magnet = True
+        params = urllib.parse.parse_qs(urllib.parse.urlsplit(s).query)
+        xt = (params.get('xt') or [''])[0]
+        if 'btih:' not in xt.lower():
+            raise BTError('只支持 btih 磁力链接')
+        h = xt.lower().split('btih:', 1)[-1].strip()
+        if len(h) == 40:
+            self.infohash = bytes.fromhex(h)
+        elif len(h) == 32:
+            self.infohash = base64.b32decode(h.upper())
+        else:
+            raise BTError('磁力链接的 btih 长度不对')
+        self.name = (params.get('dn') or ['download'])[0]
+        self.announce_urls = list(params.get('tr') or [])
+        self.meta = None
+        self.info = None
+        self.info_raw = None
+        self.pieces = []
+        self.n_pieces = 0
+        self.total = 0
+        self.piece_len = 0
+        self.files = []
+
+    def _fetch_metadata(self, timeout=60):
+        print('  磁力链接：先从 DHT 取元数据…')
+        peers = []
+        if self.use_dht:
+            self._start_dht()
+            for node in self.dht:
+                try:
+                    if not node.bootstrap():
+                        continue
+                    got, tokens = node.get_peers(self.infohash, timeout=min(30, timeout))
+                    peers.extend(sorted(got))
+                    node.announce(self.infohash, tokens)
+                    if self.verbose:
+                        print('  DHT%s 找到 peer %d 个' % ('v6' if node.family == 6 else 'v4', len(got)))
+                except Exception as e:
+                    if self.verbose:
+                        print('  DHT 失败: %s' % e)
+        if self.announce_urls:
+            try:
+                peers.extend(self.announce())
+            except Exception as e:
+                print('  tracker 失败: %s' % e)
+        peers.extend(self.peers_extra)
+        seen, uniq = set(), []
+        for p in peers:
+            if p not in seen:
+                seen.add(p)
+                uniq.append(p)
+        print('  待尝试 peer %d 个' % len(uniq))
+        deadline = time.time() + timeout
+        for peer in uniq[:60]:
+            if time.time() > deadline:
+                break
+            try:
+                info_raw = self._meta_from_peer(peer, min(15, max(3, deadline - time.time())))
+            except Exception as e:
+                if self.verbose:
+                    print('  元数据 %s:%d 失败: %s' % (peer[0], peer[1], e))
+                continue
+            if hashlib.sha1(info_raw).digest() != self.infohash:
+                if self.verbose:
+                    print('  元数据 sha1 与 infohash 不符')
+                continue
+            try:
+                info, _ = bdecode(info_raw)
+            except Exception:
+                continue
+            meta = {b'info': info}
+            if self.announce_urls:
+                meta[b'announce'] = self.announce_urls[0].encode()
+                meta[b'announce-list'] = [[u.encode()] for u in self.announce_urls]
+            self.info_raw = info_raw
+            self._load(bencode(meta), force_infohash=self.infohash)
+            self.info_raw = info_raw
+            self.magnet = False
+            print('  元数据取到：%s（%d 个分片）' % (self.name, self.n_pieces))
+            return True
+        raise BTError('没有从 DHT/peer 取到元数据（可能暂时没有做种者）')
+
+    def _meta_from_peer(self, peer, timeout):
+        sock, remote_ext = self._peer_handshake(peer, timeout)
+        try:
+            if not remote_ext:
+                raise BTError('对端不支持扩展协议')
+            self._send_ext(sock)
+            self.ext[sock] = {}
+            size = 0
+            my_id = None
+            deadline = time.time() + timeout
+            while time.time() < deadline and not size:
+                mid, payload = _bt_read(sock, max(1, deadline - time.time()))
+                if mid != 20 or not payload:
+                    continue
+                if payload[0] != 0:
+                    continue
+                d, _ = bdecode(payload[1:])
+                self.ext[sock] = d
+                size = int(d.get(b'metadata_size') or 0)
+                my_id = (d.get(b'm') or {}).get(b'ut_metadata')
+            if not size:
+                raise BTError('对端未提供元数据')
+            if not my_id:
+                raise BTError('对端不支持 ut_metadata')
+            n = (size + 16383) // 16384
+            buf = {}
+            for i in range(n):
+                req = {b'msg_type': 0, b'piece': i}
+                sock.sendall(_bt_msg(sock, 20, bytes([my_id]) + bencode(req)))
+            while len(buf) < n and time.time() < deadline:
+                mid, payload = _bt_read(sock, max(1, deadline - time.time()))
+                if mid != 20 or not payload or payload[0] != my_id:
+                    continue
+                d, used = bdecode(payload[1:])
+                if d.get(b'msg_type') == 1:
+                    buf[int(d.get(b'piece', 0))] = payload[1 + used:]
+                elif d.get(b'msg_type') == 2:
+                    raise BTError('对端拒绝元数据请求')
+            if len(buf) < n:
+                raise BTError('元数据分片不全')
+            raw = b''.join(buf[i] for i in range(n) if i in buf)
+            return raw[:size]
+        finally:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    # ---------- 扩展协议（BEP 10 / PEX） ----------
+    def _peer_handshake(self, peer, timeout):
+        sock = socket.create_connection(peer, max(3, min(timeout, 12)))
+        try:
+            sock.settimeout(timeout)
+            with self.lock:
+                self._pid_seq += 1
+                seq = self._pid_seq
+            pid = b'-OK0001-' + ('%012d' % (seq % 10**12)).encode()
+            res = bytearray(8)
+            res[5] |= 0x10
+            sock.sendall(b'\x13BitTorrent protocol' + bytes(res) + self.infohash + pid)
+            hi = _bt_exact(sock, 68)
+            if hi[1:20] != b'BitTorrent protocol':
+                raise BTError('握手格式不对')
+            if hi[28:48] != self.infohash:
+                raise BTError('infohash 不匹配')
+            return sock, bool(hi[25] & 0x10)
+        except Exception:
+            try:
+                sock.close()
+            except Exception:
+                pass
+            raise
+
+    def _send_ext(self, sock, metadata_size=None):
+        d = {b'm': {b'ut_metadata': 1, b'ut_pex': 2}, b'v': b'okwebview/1.4'}
+        if metadata_size:
+            d[b'metadata_size'] = metadata_size
+        sock.sendall(_bt_msg(sock, 20, b'\x00' + bencode(d)))
+
+    def _handle_ext(self, sock, payload):
+        if not payload:
+            return
+        if payload[0] == 0:
+            try:
+                d, _ = bdecode(payload[1:])
+            except Exception:
+                return
+            if isinstance(d, dict):
+                self.ext[sock] = d
+            return
+        d = self.ext.get(sock) or {}
+        m = d.get(b'm') or {}
+        if payload[0] == m.get(b'ut_pex'):
+            try:
+                x, _ = bdecode(payload[1:])
+            except Exception:
+                return
+            added = x.get(b'added') if isinstance(x, dict) else None
+            if isinstance(added, bytes):
+                for p in _unpack_peers(added):
+                    self._add_peer(p)
+
+    def _is_self(self, p):
+        if p[1] != self.port:
+            return False
+        if p[0] in ('127.0.0.1', '::1', '::ffff:127.0.0.1'):
+            return True
+        try:
+            return p[0] == socket.gethostbyname(socket.gethostname())
+        except OSError:
+            return False
+
+    def _add_peer(self, p):
+        if self._is_self(p):
+            return
+        with self.lock:
+            if p in self.peers or len(self.peers) >= 4000:
+                return
+            self.peers.append(p)
+            self.pfail.pop(p, None)
+            self.dead.discard(p)
+
+    # ---------- 被动监听 / 做种 ----------
+    def start_serve(self):
+        for p in range(self.port, self.port + 8):
+            sock = None
+            try:
+                s6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+                s6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                s6.bind(('::', p))
+                s6.listen(20)
+                s6.settimeout(1)
+                sock = s6
+            except OSError:
+                if s6 is not None:
+                    s6.close()
+            if sock is None:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                try:
+                    sock.bind(('0.0.0.0', p))
+                    sock.listen(20)
+                    sock.settimeout(1)
+                except OSError:
+                    sock.close()
+                    continue
+            self.port = p
+            self._serve_sock = sock
+            break
+        else:
+            if self.verbose:
+                print('  监听端口失败，上传不可用')
+            return False
+        t = threading.Thread(target=self._accept_loop)
+        t.daemon = True
+        t.start()
+        if self.verbose:
+            print('  监听 %d 端口，可被其它客户端连入' % self.port)
+        return True
+
+    def _accept_loop(self):
+        while not self._stop:
+            try:
+                conn, addr = self._serve_sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            t = threading.Thread(target=self._serve_conn, args=(conn, addr))
+            t.daemon = True
+            t.start()
+
+    def _bitfield(self):
+        n = getattr(self, 'n_pieces', 0) or 0
+        bf = bytearray((n + 7) // 8)
+        for i in self.have:
+            bf[i // 8] |= 1 << (7 - i % 8)
+        return bytes(bf)
+
+    def _serve_conn(self, conn, addr):
+        try:
+            conn.settimeout(20)
+            hi = _bt_exact(conn, 68)
+            if hi[28:48] != self.infohash:
+                return
+            res = bytearray(8)
+            res[5] |= 0x10
+            pid = b'-OK0001-' + ('%012d' % random.randint(0, 10**12)).encode()
+            conn.sendall(b'\x13BitTorrent protocol' + bytes(res) + self.infohash + pid)
+            if hi[25] & 0x10:
+                self._send_ext(conn, len(self.info_raw) if self.info_raw else 0)
+            if getattr(self, 'n_pieces', 0):
+                conn.sendall(_bt_msg(conn, 5, self._bitfield()))
+            while not self._stop:
+                mid, payload = _bt_read(conn, 20)
+                if mid is None:
+                    continue
+                if mid == 2:
+                    conn.sendall(_bt_msg(conn, 1))
+                elif mid == 6 and len(payload) >= 12:
+                    idx, begin, length = struct.unpack('>III', payload[:12])
+                    if idx in self.have and length <= 16384:
+                        try:
+                            data = self._read_piece(idx, self.piece_length(idx))
+                        except Exception:
+                            continue
+                        conn.sendall(_bt_msg(conn, 7, struct.pack('>II', idx, begin)
+                                             + data[begin:begin + length]))
+                elif mid == 20 and payload:
+                    if payload[0] == 0:
+                        self._handle_ext(conn, payload)
+                        remote = (self.ext.get(conn) or {}).get(b'm') or {}
+                        pid = remote.get(b'ut_pex')
+                        if pid and self.peers:
+                            compact = b''.join(
+                                socket.inet_aton(ip) + struct.pack('>H', prt)
+                                for ip, prt in self.peers[:20] if prt < 65536)
+                            if compact:
+                                conn.sendall(_bt_msg(conn, 20, bytes([pid]) + bencode(
+                                    {b'added': compact,
+                                     b'added.f': bytes([0]) * (len(compact) // 6)})))
+                    elif self.info_raw:
+                        try:
+                            d, _ = bdecode(payload[1:])
+                        except Exception:
+                            continue
+                        if d.get(b'msg_type') == 0:
+                            pi = int(d.get(b'piece', 0))
+                            chunk = self.info_raw[pi * 16384:(pi + 1) * 16384]
+                            resp = {b'msg_type': 1, b'piece': pi,
+                                    b'total_size': len(self.info_raw)}
+                            conn.sendall(_bt_msg(conn, 20, b'\x01' + bencode(resp) + chunk))
+        except Exception:
+            pass
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    # ---------- tracker ----------
+    def _announce_one(self, url):
+        q = urllib.parse.urlencode({
+            'info_hash': self.infohash,
+            'peer_id': self.peer_id,
+            'port': str(self.port),
+            'uploaded': '0',
+            'downloaded': str(self.done),
+            'left': str(max(0, self.total - self.done)),
+            'compact': '1',
+            'event': 'started',
+        })
+        sep = '&' if '?' in url else '?'
+        req = urllib.request.Request(url + sep + q,
+                                     headers={'User-Agent': 'okwebview/1.3 BT'})
+        opener = (urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=self._ctx))
+            if self._ctx else urllib.request.build_opener())
+        resp = opener.open(req, timeout=self.timeout)
+        body = resp.read()
+        resp.close()
+        print('  tracker 返回 %d 字节' % len(body))
+        data, _ = bdecode(body)
+        out = []
+        if data.get(b'failure reason'):
+            raise BTError(data[b'failure reason'].decode('utf-8', 'replace'))
+        peers = data.get(b'peers', b'')
+        peers6 = data.get(b'peers6', b'')
+        if isinstance(peers6, bytes) and peers6:
+            out.extend(_unpack_peers6(peers6))
+        if isinstance(peers, bytes):
+            for i in range(0, len(peers) - 5, 6):
+                ip = socket.inet_ntoa(peers[i:i + 4])
+                port = struct.unpack('>H', peers[i + 4:i + 6])[0]
+                if 0 < port < 65536:
+                    out.append((ip, port))
+        elif isinstance(peers, list):
+            for p in peers:
+                ip = p.get(b'ip', b'').decode('utf-8', 'replace')
+                port = int(p.get(b'port', 0))
+                if ip and port:
+                    out.append((ip, port))
+        return out
+
+    def _announce_udp(self, url):
+        """BEP 15 UDP tracker。"""
+        pu = urllib.parse.urlparse(url)
+        host, port = pu.hostname, pu.port or 6969
+        try:
+            af = socket.getaddrinfo(host, port, 0, socket.SOCK_DGRAM)[0][0]
+        except OSError:
+            af = socket.AF_INET
+        sock = socket.socket(af, socket.SOCK_DGRAM)
+        sock.settimeout(min(self.timeout, 6))
+        try:
+            tid = random.getrandbits(32)
+            for _ in range(2):
+                sock.sendto(struct.pack('>QII', 0x41727101980, 0, tid), (host, port))
+                try:
+                    data, _ = sock.recvfrom(4096)
+                    break
+                except socket.timeout:
+                    continue
+            else:
+                raise BTError('udp 连接超时')
+            act, rtid, cid = struct.unpack('>IIQ', data[:16])
+            if act != 0 or rtid != tid:
+                raise BTError('udp connect 响应异常')
+            pid = self.peer_id
+            left = max(0, self.total - self.done)
+            req = struct.pack('>QII20s20sQQQIIIiH', cid, 1, tid, self.infohash,
+                              pid, self.done, left, 0, 2, 0,
+                              random.getrandbits(32), -1, self.port)
+            sock.sendto(req, (host, port))
+            deadline = time.time() + self.timeout
+            while True:
+                data, _ = sock.recvfrom(8192)
+                act, rtid, interval, leech, seed = struct.unpack('>IIIII', data[:20])
+                if act == 1 and rtid == tid:
+                    break
+                if time.time() > deadline:
+                    raise BTError('udp announce 超时')
+            out = []
+            body = data[20:]
+            for i in range(0, len(body) - 5, 6):
+                ip = socket.inet_ntoa(body[i:i + 4])
+                prt = struct.unpack('>H', body[i + 4:i + 6])[0]
+                if 0 < prt < 65536:
+                    out.append((ip, prt))
+            return out
+        finally:
+            sock.close()
+
+    # ---------- WebSocket tracker ----------
+    @staticmethod
+    def _ws_send(sock, data):
+        ln = len(data)
+        if ln < 126:
+            head = struct.pack('>BB', 0x81, ln)
+        elif ln < 65536:
+            head = struct.pack('>BBH', 0x81, 126, ln)
+        else:
+            head = struct.pack('>BBQ', 0x81, 127, ln)
+        sock.sendall(head + data)
+
+    @staticmethod
+    def _ws_recv(sock):
+        while True:
+            h = _bt_exact(sock, 2)
+            op = h[0] & 0x0f
+            ln = h[1] & 0x7f
+            if ln == 126:
+                ln = struct.unpack('>H', _bt_exact(sock, 2))[0]
+            elif ln == 127:
+                ln = struct.unpack('>Q', _bt_exact(sock, 8))[0]
+            masked = h[1] & 0x80
+            mask = _bt_exact(sock, 4) if masked else b''
+            body = _bt_exact(sock, ln)
+            if masked:
+                body = bytes(b ^ mask[i % 4] for i, b in enumerate(body))
+            if op == 8:
+                raise BTError('WS 连接被关闭')
+            if op in (1, 2):
+                return body
+
+    def _ws_announce(self, url):
+        pu = urllib.parse.urlparse(url)
+        host = pu.hostname
+        port = pu.port or (443 if pu.scheme == 'wss' else 80)
+        path = (pu.path or '/') + ('?' + pu.query if pu.query else '')
+        raw = socket.create_connection((host, port), max(3, min(self.timeout, 10)))
+        raw.settimeout(self.timeout)
+        if pu.scheme == 'wss':
+            ctx = self._ctx or ssl.create_default_context()
+            raw = ctx.wrap_socket(raw, server_hostname=host)
+        key = base64.b64encode(os.urandom(16)).decode()
+        req = ('GET %s HTTP/1.1\r\nHost: %s:%d\r\nUpgrade: websocket\r\n'
+               'Connection: Upgrade\r\nSec-WebSocket-Key: %s\r\n'
+               'Sec-WebSocket-Version: 13\r\nOrigin: http://%s\r\n\r\n'
+               % (path, host, port, key, host))
+        raw.sendall(req.encode())
+        head = b''
+        while b'\r\n\r\n' not in head:
+            chunk = raw.recv(4096)
+            if not chunk:
+                raise BTError('WS 握手失败')
+            head += chunk
+        if b' 101 ' not in head.split(b'\r\n')[0]:
+            raise BTError('WS 握手被拒绝')
+        msg = {
+            'action': 'announce',
+            'info_hash': urllib.parse.quote(self.infohash, safe=''),
+            'peer_id': urllib.parse.quote(self.peer_id, safe=''),
+            'port': self.port,
+            'uploaded': 0,
+            'downloaded': int(self.done),
+            'left': max(0, int(self.total - self.done)),
+            'compact': 1,
+            'event': 'started',
+        }
+        import json as _json
+        self._ws_send(raw, _json.dumps(msg).encode())
+        doc = _json.loads(self._ws_recv(raw).decode('utf-8', 'replace'))
+        if doc.get('failure reason'):
+            raise BTError(doc['failure reason'])
+        out = []
+        peers = doc.get('peers') or ''
+        if isinstance(peers, str):
+            for p in _unpack_peers(peers.encode('latin-1', 'ignore')):
+                out.append(p)
+        elif isinstance(peers, list):
+            for p in peers:
+                if p.get('ip') and p.get('port'):
+                    out.append((p['ip'], int(p['port'])))
+        raw.close()
+        return out
+
+    def announce(self):
+        peers = []
+        for url in self.announce_urls[:6]:
+            try:
+                if url.startswith('udp://'):
+                    got = self._announce_udp(url)
+                elif url.startswith('ws'):
+                    got = self._ws_announce(url)
+                else:
+                    got = self._announce_one(url)
+            except Exception as e:
+                print('  tracker 失败: %s' % e)
+                continue
+            print('  %s → %d 个 peer' % (url.split('/')[2] if '//' in url else url, len(got)))
+            peers.extend(got)
+        seen, uniq = set(), []
+        for p in peers:
+            if p not in seen:
+                seen.add(p)
+                uniq.append(p)
+        return uniq
+
+    # ---------- webseed ----------
+    def webseeds(self):
+        ul = self.meta.get(b'url-list')
+        if not ul:
+            return []
+        if isinstance(ul, bytes):
+            ul = [ul]
+        out = []
+        for x in ul:
+            base = (x.decode('utf-8', 'replace') if isinstance(x, bytes) else x).rstrip('/')
+            if len(ul) > 1 and len(self.files) == len(ul):
+                out.append(base)          # 每文件一条 URL
+            elif base.rstrip('/').rsplit('/', 1)[-1] == self.name:
+                out.append(base)          # url-list 已指到文件本身
+            else:
+                out.append(base + '/' + urllib.parse.quote(self.name))
+        return out
+
+    # ---------- 写盘 ----------
+    def prepare(self):
+        os.makedirs(self.out_dir, exist_ok=True)
+        for rel, foff, flen in self.files:
+            path = os.path.join(self.out_dir, rel)
+            d = os.path.dirname(path)
+            if d:
+                os.makedirs(d, exist_ok=True)
+            if not os.path.exists(path):
+                with open(path, 'wb') as f:
+                    f.truncate(flen)
+            elif os.path.getsize(path) > flen:
+                with open(path, 'r+b') as f:
+                    f.truncate(flen)
+
+    def _read_piece(self, idx, length):
+        a = idx * self.piece_len
+        b = a + length
+        buf = bytearray(length)
+        for rel, foff, flen in self.files:
+            s0, s1 = max(a, foff), min(b, foff + flen)
+            if s0 < s1:
+                with open(os.path.join(self.out_dir, rel), 'rb') as f:
+                    f.seek(s0 - foff)
+                    buf[s0 - a:s1 - a] = f.read(s1 - s0)
+        return bytes(buf)
+
+    def _write_piece(self, idx, data):
+        a = idx * self.piece_len
+        b = a + len(data)
+        for rel, foff, flen in self.files:
+            s0, s1 = max(a, foff), min(b, foff + flen)
+            if s0 < s1:
+                with open(os.path.join(self.out_dir, rel), 'r+b') as f:
+                    f.seek(s0 - foff)
+                    f.write(data[s0 - a:s1 - a])
+
+    # ---------- 取 piece ----------
+    def _next_peer(self):
+        import time
+        with self.lock:
+            alive = [p for p in self.peers if p not in self.dead]
+            if not alive:
+                now = time.time()
+                if self.peers and now - self._dead_reset > 8:
+                    self._dead_reset = now
+                    self.dead.clear()
+                    self.pfail.clear()
+                    alive = list(self.peers)
+                    if self.verbose:
+                        print('  重置失效 peer 列表，共 %d 个' % len(alive))
+                else:
+                    return None
+            self._rr += 1
+            return alive[self._rr % len(alive)]
+
+    def _peer_fail(self, peer):
+        if peer is None:
+            return
+        with self.lock:
+            self.pfail[peer] = self.pfail.get(peer, 0) + 1
+            if self.pfail[peer] >= 3:
+                self.dead.add(peer)
+
+    def _connect_peer(self, peer, timeout):
+        """建连接：握手 + 扩展握手 + interested，等到 unchoke 返回 socket。"""
+        sock, remote_ext = self._peer_handshake(peer, timeout)
+        try:
+            if remote_ext:
+                self._send_ext(sock, len(self.info_raw) if self.info_raw else 0)
+                self.ext[sock] = {}
+            sock.sendall(_bt_msg(sock, 2))              # interested
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                mid, payload = _bt_read(sock, max(1, deadline - time.time()))
+                if mid is None:
+                    continue
+                if mid == 20:
+                    self._handle_ext(sock, payload)
+                    continue
+                if mid in (4, 5, 9):
+                    continue
+                if mid == 1:
+                    return sock
+                if mid == 0:
+                    raise BTError('被 choke')
+            raise BTError('等待 unchoke 超时')
+        except Exception:
+            try:
+                sock.close()
+            except Exception:
+                pass
+            raise
+
+    def _peer_piece(self, sock, idx, length, timeout, window=8):
+        """在已 unchoke 的连接上拉一个完整分片（按 16KB 块流水请求）。"""
+        got = {}                       # begin -> data
+        pending = {}                   # begin -> 请求的块长度
+        remain = list(range(0, length, 16384))
+        while True:
+            while remain and len(pending) < window:
+                st = remain.pop(0)
+                size = min(16384, length - st)
+                sock.sendall(_bt_msg(sock, 6, struct.pack('>III', idx, st, size)))
+                pending[st] = size
+            if not pending:
+                break
+            mid, payload = _bt_read(sock, timeout)
+            if mid is None:
+                continue
+            if mid == 20:
+                self._handle_ext(sock, payload)
+                continue
+            if mid == 0:
+                raise BTError('被 choke')
+            if mid in (1, 4, 5, 9):
+                continue
+            if mid != 7 or len(payload) < 8:
+                continue
+            begin = struct.unpack('>I', payload[4:8])[0]
+            size = pending.pop(begin, None)
+            rest = payload[8:]
+            if size is None:
+                continue               # 没请求过的块，丢掉
+            if len(rest) == size:
+                data = rest            # 无长度字段（Transmission 2.94）
+            elif len(rest) == size + 4:
+                data = rest[4:]        # 标准 12 字节头
+            elif len(rest) > size:
+                data = rest[-size:]
+            else:
+                continue               # 短块，等重发
+            got[begin] = data
+        if not got:
+            raise BTError('piece 没有收到任何块')
+        miss = [b for b in range(0, length, 16384) if b not in got]
+        if miss:
+            raise BTError('分片 %d 缺 %d 块' % (idx, len(miss)))
+        buf = bytearray(length)
+        for b, d in got.items():
+            buf[b:b + len(d)] = d
+        return bytes(buf)
+
+    def _webseed_piece(self, base, idx, length):
+        off = idx * self.piece_len
+        req = urllib.request.Request(base,
+                                     headers={'Range': 'bytes=%d-%d' % (off, off + length - 1),
+                                              'User-Agent': 'okwebview/1.3 BT'})
+        opener = (urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=self._ctx))
+            if self._ctx else urllib.request.build_opener())
+        resp = opener.open(req, timeout=self.timeout)
+        status = getattr(resp, 'status', 200)
+        data = resp.read()
+        resp.close()
+        if len(data) > length:
+            if status == 206:
+                return data
+            # 服务器忽略 Range 时直接切出需要的片段
+            return data[off:off + length]
+        return data
+
+    # ---------- DHT ----------
+    def _start_dht(self):
+        if not isinstance(self.dht, list):
+            self.dht = []
+            for fam in (4, 6):
+                try:
+                    self.dht.append(DHTNode(bt_port=self.port, verbose=False, family=fam))
+                except Exception:
+                    pass
+        return self.dht
+
+    def _dht_discover(self):
+        peers = []
+        nodes = self._start_dht()
+        if len(nodes) == 2:
+            try:
+                if nodes[0].bootstrap() and nodes[0].extra6:
+                    n = nodes[1].seed_nodes(nodes[0].extra6)
+                    if self.verbose:
+                        print('  DHTv6 从 v4 节点拿到 %d 个 v6 节点' % n)
+            except Exception:
+                pass
+        for node in nodes:
+            try:
+                if not node.bootstrap():
+                    if self.verbose:
+                        print('  DHT%s bootstrap 无响应，跳过'
+                              % ('' if node.family == 4 else 'v6'))
+                    continue
+                got, tokens = node.get_peers(self.infohash, timeout=min(30, self.timeout))
+                node.announce(self.infohash, tokens)
+                peers.extend(got)
+                if self.verbose:
+                    print('  DHT%s 找到 peer %d 个'
+                          % ('' if node.family == 4 else 'v6', len(got)))
+            except Exception as e:
+                if self.verbose:
+                    print('  DHT 失败: %s' % e)
+        return sorted(set(peers))
+
+    # ---------- 主流程 ----------
+    def download(self):
+        if self.magnet:
+            self._fetch_metadata()
+        self.prepare()
+        skip = 0
+        self.have = set()
+        if self.resume:
+            for idx in range(self.n_pieces):
+                ln = self.piece_length(idx)
+                try:
+                    ok = hashlib.sha1(self._read_piece(idx, ln)).digest() == self.pieces[idx]
+                except Exception:
+                    ok = False
+                if ok:
+                    with self.lock:
+                        self.done += ln
+                    self.have.add(idx)
+                    skip += 1
+            if skip:
+                print('  已有 %d/%d 个分片完整，跳过' % (skip, self.n_pieces))
+        self.queue = collections.deque(
+            i for i in range(self.n_pieces) if i not in self.have)
+
+        print('torrent: %s' % self.name)
+        print('  总大小 %s  分片 %d × %s' % (
+            _human(self.total), self.n_pieces, _human(self.piece_len)))
+        print('  infohash %s' % self.infohash.hex())
+        self.start_serve()
+        self.peers = self.announce() if self.announce_urls else []
+        if self.use_dht:
+            self.peers.extend(self._dht_discover())
+        for p in self.peers_extra:
+            if p not in self.peers:
+                self.peers.append(p)
+        try:
+            self.lsd = LSD(self.port, self.infohash.hex(), self.verbose)
+            if self.lsd.start(self._add_peer):
+                pass
+        except Exception as e:
+            if self.verbose:
+                print('  LSD 启动失败: %s' % e)
+        seen = set()
+        uniq = []
+        for p in self.peers:
+            if p not in seen:
+                seen.add(p)
+                uniq.append(p)
+        self.peers = uniq
+        if self.peers_extra:
+            print('  手动 peer: %s' % ', '.join('%s:%d' % p for p in self.peers_extra))
+        self.seeds = self.webseeds()
+        peers, seeds = self.peers, self.seeds
+        if self.limit_pieces:
+            self.queue = collections.deque(range(min(self.limit_pieces, self.n_pieces)))
+        if seeds:
+            print('  webseed %d 个: %s' % (len(seeds), seeds[0]))
+        if self.verbose and self.peers:
+            print('  peer 列表: %s' % ', '.join('%s:%d' % p for p in self.peers[:8]))
+        if not peers and not seeds and self.lsd:
+            wait_until = time.time() + 10
+            while time.time() < wait_until and not self.peers:
+                time.sleep(0.5)
+            if self.peers:
+                if self.verbose:
+                    print('  LSD 找到 peer %d 个' % len(self.peers))
+            peers, seeds = self.peers, self.seeds
+        if not peers and not seeds:
+            raise BTError('没有可用 peer，也没有 webseed')
+        if self.verbose:
+            print('  启动 %d 个下载线程' % self.threads)
+
+        t0 = time.time()
+        stop_prog = threading.Event()
+
+        def progress():
+            while not stop_prog.is_set():
+                time.sleep(0.3)
+                with self.lock:
+                    done = self.done
+                el = max(1e-6, time.time() - t0)
+                pct = 100.0 * done / self.total if self.total else 0
+                sys.stdout.write('\r  %5.1f%%  %s/%s  %s/s  peer %d  web %d  ' % (
+                    pct, _human(done), _human(self.total),
+                    _human(done / el), self.peer_hits, self.webseed_hits))
+                sys.stdout.flush()
+            sys.stdout.write('\n')
+
+        pt = threading.Thread(target=progress)
+        pt.daemon = True
+        pt.start()
+
+        def store(idx, data):
+            ln = self.piece_length(idx)
+            if hashlib.sha1(data).digest() != self.pieces[idx]:
+                self.bad_hash += 1
+                raise BTError('sha1 不符')
+            with self.wlock:
+                self._write_piece(idx, data)
+                if hashlib.sha1(self._read_piece(idx, ln)).digest() != self.pieces[idx]:
+                    raise BTError('写入后回读校验失败')
+            with self.lock:
+                self.done += ln
+
+        def worker():
+            sock, peer = None, None
+            while not self._stop:
+                with self.lock:
+                    if not self.queue:
+                        if sock:
+                            try:
+                                sock.close()
+                            except Exception:
+                                pass
+                        return
+                    idx = self.queue.popleft()
+                ln = self.piece_length(idx)
+                ok = False
+                for attempt in range(3):
+                    if ok:
+                        break
+                    if sock is None:
+                        peer = self._next_peer()
+                        if peer is not None:
+                            try:
+                                sock = self._connect_peer(peer, self.timeout)
+                            except Exception as e:
+                                self.errors.append('连接 %s:%d 失败: %s' % (peer[0], peer[1], e))
+                                if self.verbose:
+                                    print('  [debug] 连接 %s:%d 失败: %r' % (peer[0], peer[1], e))
+                                if os.environ.get('OKWDEBUG'):
+                                    print('\n[dbg] connect %s:%d %r' % (peer[0], peer[1], e))
+                                self._peer_fail(peer)
+                                sock, peer = None, None
+                    if sock is not None:
+                        try:
+                            data = self._peer_piece(sock, idx, ln, min(self.timeout, 15))
+                            store(idx, data)
+                            with self.lock:
+                                self.peer_hits += 1
+                                self.pfail.pop(peer, None)
+                            ok = True
+                            continue
+                        except Exception as e:
+                            self.errors.append('peer %s:%d: %s' % (peer[0], peer[1], e))
+                            if self.verbose:
+                                print('  [debug] peer %s:%d: %r' % (peer[0], peer[1], e))
+                            if os.environ.get('OKWDEBUG'):
+                                print('\n[dbg] piece %s:%d %r' % (peer[0], peer[1], e))
+                            try:
+                                sock.close()
+                            except Exception:
+                                pass
+                            sock, peer = None, None
+                            self._peer_fail(peer)
+                    for base in self.seeds:
+                        try:
+                            data = self._webseed_piece(base, idx, ln)
+                            store(idx, data)
+                            with self.lock:
+                                self.webseed_hits += 1
+                            ok = True
+                            break
+                        except Exception as e:
+                            self.errors.append('webseed: %s' % e)
+                    if not ok:
+                        time.sleep(0.5 if sock is not None else 2)
+                if not ok:
+                    with self.lock:
+                        self.queue.append(idx)
+
+        try:
+            ts = [threading.Thread(target=worker) for _ in range(self.threads)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+        finally:
+            stop_prog.set()
+            time.sleep(0.4)
+
+        if self.queue:
+            print('  失败样例: %s' % (self.errors[:3],))
+            raise BTError('还有 %d 个分片没下完' % len(self.queue))
+        self.bad_ok = True
+        print('完成 %s，保存到 %s' % (self.name, os.path.abspath(self.out_dir)))
+        if self.seed_secs:
+            print('  继续做种 %d 秒（端口 %d）…' % (self.seed_secs, self.port))
+            end = time.time() + self.seed_secs
+            try:
+                while time.time() < end:
+                    time.sleep(1)
+            except KeyboardInterrupt:
+                pass
+        self._stop = True
+        try:
+            self._serve_sock.close()
+        except Exception:
+            pass
+        if self.lsd:
+            self.lsd.close()
+        return self.out_dir
+
+
+# =========================================================
+# 命令行
+# =========================================================
+
+def main():
+    if os.environ.get('OKWDEBUG'):
+        import faulthandler
+        import signal
+        faulthandler.register(signal.SIGUSR1, all_threads=True)
+    ap = argparse.ArgumentParser(description='SSH 下的轻量网页工具（Qt/PyQt/GTK/HTTP 自动选择）')
+    ap.add_argument('url', nargs='?')
+    ap.add_argument('-c', '--cookies', help='Cookie 文件路径')
+    ap.add_argument('-k', '--insecure', action='store_true', help='跳过 HTTPS 证书校验')
+    ap.add_argument('-b', '--backend', default='auto',
+                    choices=['auto', 'qt', 'pyqt', 'gtk', 'http'])
+    ap.add_argument('-g', '--gtk', action='store_true', help='等价 --backend gtk')
+    ap.add_argument('--wait', type=int, default=0,
+                    help='加载后等待毫秒数，再执行 --js/--shot（动态页面用）')
+    ap.add_argument('--js', help='加载后执行的 JavaScript，打印结果后退出')
+    ap.add_argument('--shot', help='加载后截图到指定路径')
+    ap.add_argument('-d', '--download', help='下载该 URL（多线程分段）')
+    ap.add_argument('-o', '--output', help='下载保存文件名')
+    ap.add_argument('-t', '--threads', type=int, default=4, help='下载线程数，默认 4')
+    ap.add_argument('-u', '--auth', help='HTTP Basic 认证 用户:密码')
+    ap.add_argument('-r', '--resume', action='store_true', default=True,
+                    help='断点续传（默认开）')
+    ap.add_argument('--no-resume', dest='resume', action='store_false',
+                    help='关闭断点续传')
+    ap.add_argument('--retries', type=int, default=3, help='失败重试次数，默认 3')
+    ap.add_argument('--bt-pieces', type=int, default=0,
+                    help='BT 只下前 N 个分片（测试用，0 为全部）')
+    ap.add_argument('--bt-peer', help='手动指定 peer，ip:port[,ip:port]')
+    ap.add_argument('--no-dht', dest='no_dht', action='store_true',
+                    help='禁用 DHT（默认开启，用 UDP 6881 附近的端口）')
+    ap.add_argument('--bt-seed', type=int, default=0,
+                    help='下载完成后继续做种 N 秒')
+    ap.add_argument('--ed2k-servers', help='逗号分隔的 ed2k 服务器 ip:port，优先使用')
+    ap.add_argument('--ed2k-peer', help='手动指定 ed2k peer，ip:port[,ip:port]')
+    ap.add_argument('--list-backends', action='store_true', help='显示各后端可用性')
+    ap.add_argument('-v', '--verbose', action='store_true')
+    args = ap.parse_args()
+
+    if args.download:
+        try:
+            if is_ed2k(args.download):
+                srv = None
+                if args.ed2k_servers:
+                    srv = [(x.rsplit(':', 1)[0], int(x.rsplit(':', 1)[1]))
+                           for x in args.ed2k_servers.split(',') if ':' in x]
+                return 0 if run_ed2k(args.download, args.output, args.threads,
+                                     verbose=args.verbose,
+                                     server_list=srv,
+                                     peers_extra=parse_peers(args.ed2k_peer)) else 1
+            if is_torrent(args.download):
+                return run_bt(args.download, args.output or '.', args.threads,
+                              args.insecure, args.bt_pieces,
+                              parse_peers(args.bt_peer), not args.no_dht,
+                              args.bt_seed)
+            auth = tuple(args.auth.split(':', 1)) if args.auth else None
+            Downloader(args.download, args.output, threads=args.threads,
+                       insecure=args.insecure, auth=auth,
+                       resume=args.resume, retries=args.retries).run()
+        except Exception as e:
+            print('下载失败: %s' % e, file=sys.stderr)
+            return 1
+        return 0
+
+    if args.list_backends:
+        st = backend_status()
+        for name in BACKEND_ORDER:
+            print('%-5s %s' % (name, '可用' if st[name] else '不可用'))
+        return 0
+
+    backend_name = 'gtk' if args.gtk else args.backend
+    try:
+        backend = create_backend(backend_name, args.cookies, args.insecure,
+                                 verbose=args.verbose)
+    except Exception as e:
+        print('后端初始化失败: %s' % e, file=sys.stderr)
+        return 1
+
+    print('后端: %s' % backend.name)
+
+    if args.url:
+        backend.open(args.url)
+        if args.wait:
+            backend.wait(args.wait)
+        if args.js:
+            print(backend.js(args.js))
+            return 0
+        if args.shot:
+            print(backend.shot(args.shot))
+            return 0
+    repl(backend, args.cookies, args.insecure)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

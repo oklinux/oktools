@@ -1,0 +1,311 @@
+#!/bin/bash
+
+vncstart() {
+vncgl=50
+export HOME=/home/vncserver
+[ ! -f /etc/okvnc.pass ]&& cp $HOME/.vnc/passwd /etc/okvnc.pass
+for aa in konsole xteam rvt ;do
+if type -p $aa;then
+tee <<xp-vnc>$HOME/.vnc/xstartup
+while [ k = k ]; do
+"$aa" --fullscreen;sleep 14200;done
+xp-vnc
+chmod +x $HOME/.vnc/xstartup
+sudo -u vncuser vncserver -geometry 800x600 :$vncgl
+okfrp $(expr "5900" + "$vncgl")
+vncgl=$(expr "$vncgl" + 1 )
+break
+sleep 1;fi;done
+
+for dd in /etc/okfrp/*-okvncs ;do
+[ -f "$dd" ]&& vncgl=$(expr "$vncgl" + 1 )&&
+ bash $dd && okfrp $(expr "5900" + "$vncgl")&&\
+ okfrp $(expr "5800" + "$vncgl")
+done
+if [ ! -z "$1" ];then
+desktop $1 $2
+fi
+
+if [ -d "$HOME/VirtualBox VMs" ];then
+for i in $(ls "$HOME/VirtualBox VMs") ;do
+tee <<xp-vnc>$HOME/.vnc/xstartup
+while [ k = k ]; do
+VBoxManage startvm "$i"
+sleep 133;done
+xp-vnc
+sudo -u vncuser vncserver -geometry 970x540 :$vnc
+okfrp $(expr "5900" + "$vncgl")
+vnc=$(expr "$vncgl" + 1 )
+sleep 2;done;fi
+}
+
+
+desktop() {
+[ ! -z "$1" ] && if [ ! -f /etc/okfrp/$1.look ];then
+[ -z "$2" ]&& mm=$vncgl$$ ;echo $mm
+useradd $1 -m -d /home/$1 -r -p "$2$mm"  -s /bin/bash
+tee <<shelltxt>/etc/okfrp/$vncgl-okvncs
+#!/bin/bash
+[ "pw" == "\$1" ] && su "$1" -c vncpasswd <<txt
+$2$mm
+$2$mm
+txt
+[ root == $1 ] && export HOME=/root
+if [ root != $1 -a \$(id -u) == 0 ];then
+ su $1 -c \$0
+exit ; fi
+type -p systemctl &&\
+type -p firewall-cmd &&\
+systemctl stop firewalld.service
+for aa in mate-session gnome-session startxfce4 startkde ;do
+if type -p \$aa;then
+mkdir -p \$HOME/.vnc
+tee <<xp-vnc>\$HOME/.vnc/xstartup
+#!/bin/bash
+unset SESSION_NANAGER
+unset DBUS_SESSION_BUS_ADDRESS
+while [ k = k ]; do
+exec /usr/bin/\$aa;sleep 14200;done
+xp-vnc
+chmod +x \$HOME/.vnc/xstartup
+vncserver -geometry 1600x900 :$vncgl
+fi;done
+shelltxt
+chmod +x /etc/okfrp/$vncgl-okvncs
+bash /etc/okfrp/$vncgl-okvncs pw
+okfrp $(expr "5900" + "$vncgl")
+ln -s /etc/okfrp/$vncgl-okvncs /etc/okfrp/$1.look
+fi
+}
+
+autosrv() {
+while [ k = k ]; do
+case  `date +%H` in
+03*)
+vncserver -kill :3400
+vncserver -kill :3398
+sleep 2000;;
+*)sh "$0" run 2>&1 >/dev/null &
+sleep 9400;;
+esac
+done
+}
+
+okfrp() {
+if type -p frpc $null ;then
+cnf=/etc/okfrp/frpc.cnf
+lip="$2"
+[ -z "$lip" ]&& lip=127.0.0.1
+[ -f $cnf ] &&. $cnf
+[ -z "$server" ] && echo "请输入‘服务器IP 服务器端口  起始转发端口 token’"&& read server serverport remote_port token
+[ -z "$remote_port" ]&& servr="" && okfrp
+echo "\"$server:$remote_port\"" >/etc/okfrp/okfrp.cnf
+rport="$remote_port,$(expr $remote_port + 1)-$(expr $remote_port + 9)"
+[ !  -f "$cnf" ]&& tee <<conf>$cnf
+[common]
+server_addr = $server
+server_port = $serverport
+token=$token
+
+[frp$remote_port]
+type = tcp
+local_ip =  $lip
+local_port=22,5900-5908
+remote_port=$rport
+conf
+testfrp &
+fi
+}
+
+testnet() {
+while [ k == k ];do
+sleep 9000
+! wget -T15 -t1 -O/tmp/okfrp.look -o/tmp/okfrp.tmp "www.baidu.com" &&\
+! wget -T15 -t1 -O/tmp/okfrp.look -o/tmp/okfrp.tmp "www.qq.com" &&reboot
+done
+}
+
+testfrp() {
+if type -p frpc ;then
+testnet &
+cnf=/etc/okfrp/okfrp.cnf
+[ -z "$1" ]&&[ -f $cnf ] &&. $cnf
+wget -T15 -t1 -O/tmp/okfrp.look -o/tmp/okfrp.tmp "$server"
+xx="$(cat /tmp/okfrp.look)"
+xx="$xx$(cat /tmp/okfrp.tmp|grep HTTP)"
+if [ -z "$xx" ];then
+frpc -c /etc/okfrp/frpc.cnf >/tmp/okfrp.log &
+fi
+fi
+}
+doapt() {
+yzml dpkg --help>/dev/null
+[  "$fh" == 11 ]&& for d in $deb ;do
+for a in apt-get apt yum dnf ;do
+yzml $a
+[  "$fh" == 11 ]&&sudo $a install $d -y>/dev/null &&break
+done;done
+}
+
+yzml() {
+fh=00
+mllj=$(echo "$PATH"|sed -e 's/:/ /g')
+for ss in $mllj ;do
+case $1 in
+-fo)[ -f  "$ss/$2" ]&&echo "1"&&break ;;
+*)[ -f  "$ss/$1" ]&&fh=11&&break ;;
+esac
+done
+}
+
+inst() {
+deb="vnc4server konsole"
+if [ $(id -u) != 0 ];then
+sudo bash "$0" "$@"
+exit;fi
+[ "poff" == "p$1" ]&& echo "guanji=$2">/etc/okoff
+case "$0" in
+okvncs) ;;
+*/bin/okvncs) ;;
+*)
+doapt
+if type -p x0vncserver $null ;then
+if [ -d /etc/xdg/autostart ]; then
+desk=/etc/xdg/autostart/okvncs.desktop
+elif [ -d /usr/share/autostart ]; then
+desk=/usr/share/autostart/okvncs.desktop
+elif [ -d /etc/okffrp ]; then
+desk=/etc/okfrp/autostart/okvncs.desktop
+fi
+tee <<desk>$desk
+[Desktop Entry]
+Exec=x0vncserver -rfbport 5900 -PasswordFile /etc/okvnc.pass &
+GenericName=VNCServer
+Name=VNCServer
+StartupNotify=false
+Terminal=false
+Type=Application
+desk
+fi
+
+tee <<service>/etc/init.d/okvncs-d
+#!/bin/bash
+### BEGIN INIT INFO
+# Provides:          okvncs-d
+# Required-Start:    \$remote_fs \$syslog
+# Required-Stop:     \$remote_fs \$syslog
+# Default-Start:     2 3 4 5
+# Default-Stop:      1
+# Short-Description: OKVNCs
+# Description:       Auto Start VNC Server By sjchenkan
+### END INIT INFO
+export PATH=/bin:/sbin:\$PATH
+rundeamon() {
+[ -f /etc/okoff ]&& . /etc/okoff
+while [ k = k ]; do
+case \`date +%H\` in
+\$guanji)poweroff ;;
+*) /bin/okvncs auto 2>&1 >/tmp/okvncs.log &
+type -p wget && if type -p frpc ;then
+sleep 55 ; cnf=/etc/okfrp/okfrp.cnf
+[ -f \$cnf ] &&. \$cnf
+wget -T15 -t1 -O/tmp/okfrp.look -o/tmp/okfrp.tmp "\$server:\$remote_port"
+xx="\$(cat /tmp/okfrp.look)"
+xx="\$xx\$(cat /tmp/okfrp.tmp|grep HTTP)"
+if [ -z "\$xx" ];then
+frpc -c /etc/okfrp/frpc.cnf >/tmp/okfrp.log &
+fi;fi
+echo [OK]
+sleep 2500 ;;
+esac
+done
+}
+case "\$1" in
+start) rundeamon &;;
+startsrv)rundeamon;;
+stop) echo not stop ;;
+esac
+service
+mkdir -p /etc/init.d
+cp -rf $0 /etc/init.d/okvncs-d
+chmod 777 /etc/init.d/okvncs-d
+tee <<srfvtxt>/etc/systemd/system/okvncs-d.service
+[Unit]
+Description=OKVNCs Deamon Service
+After=network.target
+
+[Service]
+Type=simple
+RestartSec=5s
+ExecStart=/bin/bash /etc/init.d/okvncs-d startsrv
+ExecReload=/bin/bash /etc/init.d/okvncs-d startsrv
+
+[Install]
+WantedBy=multi-user.target
+srfvtxt
+systemctl enable okvncs-d >/dev/null
+systemctl start okvncs-d
+chmod +x /etc/init.d/okvncs-d
+sudo cp -rf "$0" /bin/okvncs
+chmod 777 /bin/okvncs
+useradd vncuser -m -d /home/vncserver
+vncpw
+if type -p systemctl ;then
+systemctl enable okvncs-d
+elif [ -x /sbin/chkconfig ];then
+chkconfig okvncs-d on
+elif [ -f /usr/sbin/update-rc.d ];then
+update-rc.d okvncs-d start 80 2 3 4 5 . stop 20 1 .
+update-rc.d okvncs-d enable ;fi
+service okvncs-d start
+mkdir -p /etc/okfrp
+chmod -R 777 /etc/okfrp
+okfrp 22
+okfrp 5900
+okfrp 3389
+;;
+esac
+exit
+}
+
+vncpw() {
+[ "reset" == "$1" ]&& rm /etc/okvnc.pass
+if [ ! -f /etc/okvnc.pass ]; then
+mm="$(date +%d%H%S)" ;echo $mm
+su vncuser -c vncpasswd <<txt
+$mm
+$mm
+txt
+cp /home/vncserver/.vnc/passwd /etc/okvnc.pass
+fi
+}
+
+xrdp() {
+tee <<xxrdp>~/.Xsession
+#!/bin/bash
+unset SESSION_NANAGER
+unset DBUS_SESSION_BUS_ADDRESS
+
+or i in startxfce4 mate-session startkde gnome-session konsole ;do
+type -p \$i && \$i && break
+done
+xxrdp
+deb="xrdp xrdp-pulseaudio*"
+doapt
+
+if type -p systemctl ;then
+sudo systemctl enable xrdp ;fi
+}
+null="2>/dev/null >/dev/null"
+
+case "$1" in
+ins)inst ;;
+xrdp) xrdp ;;
+pass) vncpw  reset ;;
+add) vncstart $2 ;;
+off)inst off $2;;
+run)vncstart ;;
+auto) autosrv & ;;
+*)inst
+sudo -u vncuser  "$0" run 2>&1 >/dev/null &;;
+esac
