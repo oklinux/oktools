@@ -6,6 +6,7 @@
 #include <pthread.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
 
 #define RING_CAP  (1u << 20)
@@ -31,6 +32,7 @@ typedef struct { int sid, flags; } wjob_t;
 
 static struct {
     int fd;
+    long last_rx_ms;     /* 最近一次从链路收到帧的时刻（CLOCK_MONOTONIC 毫秒） */
     int connected;
     int encrypted, mux_ok;
     ok_link_t link;
@@ -153,6 +155,11 @@ static void *reader_main(void *arg)
     while (G.reader_run) {
         int ft = 0;
         ssize_t n = ok_link_recv(&G.link, &ft, buf, sizeof buf);
+        if (n >= 0) {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            G.last_rx_ms = (long)now.tv_sec * 1000L + now.tv_nsec / 1000000L;
+        }
         if (n < 0) {
             ok_log("warn", "链路读取结束（%zd）", n);
             break;
@@ -280,6 +287,26 @@ int ok_mux_connect(const char *host, int port, const char *expect_fp,
     if (inet_pton(AF_INET, host, &sa.sin_addr) != 1) return -1;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
+#ifdef TCP_USER_TIMEOUT
+    /* 数据发出后 10 秒内没被确认就让内核把这条连接判死：
+       链路被 TCP 重传退避卡住时，read/write 会直接报错，不必等默认的十几分钟。 */
+    { int uto = 10000; setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &uto, sizeof uto); }
+#endif
+    { int one = 1;
+      setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one);
+#ifdef TCP_KEEPIDLE
+      int idle = 20, intv = 5, cnt = 3;
+      setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);
+      setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intv, sizeof intv);
+      setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof cnt);
+#endif
+    }
+    /* 连接与握手阶段给上读写超时：对端半死（进程停了但内核还 ACK）时
+       不会把重连线程永久卡在 read 上；握手成功后清掉，读线程恢复无超时阻塞。 */
+    { struct timeval tv = { 8, 0 };
+      setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+      setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    }
     if (connect(fd, (struct sockaddr *)&sa, sizeof sa) != 0) {
         snprintf(G.last_err, sizeof G.last_err, "connect: %s", strerror(errno));
         close(fd);
@@ -300,6 +327,10 @@ int ok_mux_connect(const char *host, int port, const char *expect_fp,
     G.connected = 1;
     G.encrypted = G.link.encrypted;
     G.mux_ok = *mux;
+    { struct timeval tv = { 0, 0 };
+      setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+      setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    }
     G.reader_run = 1;
     pthread_create(&G.reader, NULL, reader_main, NULL);
     return 0;
@@ -445,4 +476,15 @@ void ok_mux_status(int *connected, int *encrypted, int *mux_ok, int *single_stat
     *mux_ok = G.mux_ok;
     *single_state = G.single_state;
     if (err) snprintf(err, cap, "%s", G.last_err);
+}
+
+int ok_mux_ping(void)
+{
+    if (!G.connected) return -1;
+    return ok_link_send(&G.link, T_PING, NULL, 0);
+}
+
+long ok_mux_last_rx(void)
+{
+    return G.last_rx_ms;
 }

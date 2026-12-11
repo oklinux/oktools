@@ -6,7 +6,7 @@
 #include <stdio.h>
 #include <sys/types.h>
 
-#define OKRP_VERSION "0.9.3"
+#define OKRP_VERSION "0.9.4"
 #define OKRP_KEYDIR_ENV "OKRP_KEY_DIR"
 #define OKRP_DEFAULT_KEY "id_ed25519"
 #define OKRP_SOCK_ENV "OKRP_CTL_SOCK"
@@ -307,6 +307,8 @@ int ok_mux_stream_send(int sid, const uint8_t *d, size_t n);
 ssize_t ok_mux_stream_recv(int sid, int timeout_ms, uint8_t *out, size_t cap);
 int ok_mux_stream_close(int sid);
 void ok_mux_status(int *connected, int *encrypted, int *mux_ok, int *single_state, char *err, size_t cap);
+int ok_mux_ping(void);
+long ok_mux_last_rx(void);
 
 /* ---------------- control ---------------- */
 /* daemon_opts_t 定义在下面，这里提前前置声明 */

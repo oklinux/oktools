@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 static struct {
@@ -30,7 +31,77 @@ static struct {
     int conns;
     int64_t bytes;
     int connected, encrypted, mux_ok;
+    char mhost[64];             /* 服务端地址，断链重连用 */
+    int msport;
+    pthread_t wd;
+    int wdrun;
 } C;
+
+/* 活跃本地连接 fd：重连前要能把阻塞在 read 上的上行线程打断 */
+static int g_act[64];
+static pthread_mutex_t g_actlk = PTHREAD_MUTEX_INITIALIZER;
+
+/* 同一时刻只允许一处发起重连 */
+static pthread_mutex_t g_recon = PTHREAD_MUTEX_INITIALIZER;
+
+static void act_add(int fd)
+{
+    pthread_mutex_lock(&g_actlk);
+    for (int i = 0; i < 64; i++) if (g_act[i] == 0) { g_act[i] = fd; break; }
+    pthread_mutex_unlock(&g_actlk);
+}
+
+static void act_del(int fd)
+{
+    pthread_mutex_lock(&g_actlk);
+    for (int i = 0; i < 64; i++) if (g_act[i] == fd) g_act[i] = 0;
+    pthread_mutex_unlock(&g_actlk);
+}
+
+static void act_shutdown_all(void)
+{
+    pthread_mutex_lock(&g_actlk);
+    for (int i = 0; i < 64; i++) if (g_act[i] > 0) shutdown(g_act[i], SHUT_RDWR);
+    pthread_mutex_unlock(&g_actlk);
+}
+
+static long mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long)ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
+/* 链路断开时就地重建一条 mux 链路；监听端口不动，新连接照常进来。
+   force=1 表示"已判定卡死"：此时 G.connected 还挂着旧链路，必须强制重建。 */
+static int cli_reconnect(int force)
+{
+    int rc;
+    pthread_mutex_lock(&g_recon);
+    if (!force) {
+        int c = 0, e = 0, m = 0, s = 0;
+        ok_mux_status(&c, &e, &m, &s, NULL, 0);
+        if (c) { pthread_mutex_unlock(&g_recon); return 0; }   /* 别人已经接上了 */
+    }
+    ok_log("warn", force ? "链路卡死，强制重建 %s:%d" : "链路已断，重连 %s:%d", C.mhost, C.msport);
+    act_shutdown_all();
+    C.stop = 1;                       /* 让已有的流线程先退 */
+    usleep(700000);
+    ok_mux_disconnect();
+    char fp[64] = "";
+    int cry = 0, mx = 0;
+    rc = ok_mux_connect(C.mhost, C.msport, "", fp, sizeof fp, &cry, &mx);
+    C.stop = 0;
+    if (rc == 0) {
+        ok_log("info", "链路重连成功 %s:%d（加密=%d 多路=%d 指纹=%s）", C.mhost, C.msport, cry, mx, fp);
+        C.connected = 1;
+        return 0;
+    }
+    ok_log("warn", "链路重连失败 %s:%d", C.mhost, C.msport);
+    C.connected = 0;
+    pthread_mutex_unlock(&g_recon);
+    return -1;
+}
 
 typedef struct { int sid; int fd; } cli_flow_t;
 
@@ -50,6 +121,7 @@ static void *flow_up(void *p)
         pthread_mutex_unlock(&C.lk);
     }
     free(buf);
+    act_del(f->fd);
     ok_mux_stream_close(f->sid);
     shutdown(f->fd, SHUT_RDWR);
     return NULL;
@@ -74,7 +146,45 @@ static void *flow_down(void *p)
         pthread_mutex_unlock(&C.lk);
     }
     free(buf);
+    act_del(f->fd);
     shutdown(f->fd, SHUT_RDWR);
+    return NULL;
+}
+
+/* 链路看门狗：发心跳、发现链路卡死就重连 */
+static void *cli_watchdog(void *arg)
+{
+    (void)arg;
+    int poke = 0, backoff = 0;
+    while (C.running) {
+        usleep(1000000);
+        if (!C.running) break;
+        int c = 0, e = 0, m = 0, s = 0;
+        ok_mux_status(&c, &e, &m, &s, NULL, 0);
+        if (!c) {
+            if (backoff > 0) { backoff--; continue; }   /* 重连失败后退避 5 秒再试 */
+            if (cli_reconnect(0) != 0) backoff = 5;
+            poke = 0;
+            continue;
+        }
+        backoff = 0;
+        long now = mono_ms(), last = ok_mux_last_rx();
+        long quiet = now - last;
+        if (quiet > 8000) {
+            if (poke++ >= 2) {
+                ok_log("warn", "链路 %ld 秒收不到任何帧，判定卡死，主动重连", quiet / 1000);
+                if (cli_reconnect(1) != 0) backoff = 5;
+                poke = 0;
+            } else {
+                ok_mux_ping();
+            }
+        } else if (quiet > 4000) {
+            ok_mux_ping();          /* 空闲保活，服务端回 PONG 就刷新 last_rx */
+            poke = 0;
+        } else {
+            poke = 0;
+        }
+    }
     return NULL;
 }
 
@@ -94,7 +204,10 @@ static void *cli_accept(void *arg)
         int conn = 0, enc = 0, mux = 0, single = 0;
         ok_mux_status(&conn, &enc, &mux, &single, NULL, 0);
         if (!conn) {
-            /* 链路断了就拒掉这一条，但监听继续开着：下次 mux 连上就自动恢复 */
+            /* 链路断了就地重连一次；连上就把这条连接正常服务掉 */
+            if (cli_reconnect(0) == 0) ok_mux_status(&conn, &enc, &mux, &single, NULL, 0);
+        }
+        if (!conn) {
             ok_log("warn", "客户端链路已断，拒掉新连接（监听保留）");
             C.connected = 0;
             close(cfd);
@@ -105,6 +218,7 @@ static void *cli_accept(void *arg)
         int sid = C.sid++;
         C.conns++;
         pthread_mutex_unlock(&C.lk);
+        act_add(cfd);
         if (ok_mux_stream_open_host(sid, C.bhost, C.bport) != 0) {
             close(cfd);
             continue;
@@ -147,6 +261,8 @@ int ok_cli_start(const char *host, int sport, const char *link_name, int lport,
         return -2;
     }
     snprintf(C.bhost, sizeof C.bhost, "%s", bhost && *bhost ? bhost : "127.0.0.1");
+    snprintf(C.mhost, sizeof C.mhost, "%s", host);
+    C.msport = sport;
     C.bport = bport;
     C.sid = g_sid_next;
     g_sid_next += 1000;
@@ -174,6 +290,7 @@ int ok_cli_start(const char *host, int sport, const char *link_name, int lport,
         close(C.lsock);
         return -5;
     }
+    if (pthread_create(&C.wd, NULL, cli_watchdog, NULL) == 0) C.wdrun = 1;
     ok_log("info", "客户端就绪 本地 127.0.0.1:%d → %s:%d（经 %s:%d，加密=%d 多路=%d 指纹=%s）",
            lport, C.bhost, bport, host, sport, crypto, mux, fp);
     (void)link_name;
@@ -185,9 +302,12 @@ void ok_cli_stop(void)
     if (!C.running) return;
     C.running = 0;
     C.stop = 1;
+    act_shutdown_all();
     shutdown(C.lsock, SHUT_RDWR);
     close(C.lsock);
     pthread_join(C.th, NULL);
+    if (C.wdrun) { pthread_join(C.wd, NULL); C.wdrun = 0; }
+    usleep(200000);
     ok_mux_disconnect();
     pthread_mutex_destroy(&C.lk);
 }
