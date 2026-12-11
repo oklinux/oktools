@@ -83,7 +83,12 @@ int ok_daemon_main(int argc, char **argv)
     if (!o.okr_dir && o.key_dir) o.okr_dir = o.key_dir;
     if (!o.sock) {
         const char *e = getenv(OKRP_SOCK_ENV);
-        o.sock = (e && *e) ? e : OKRP_DEFAULT_SOCK;
+        if (e && *e) o.sock = e;
+        else if (o.key_dir && o.key_dir[0]) {
+            static char sp[600];
+            snprintf(sp, sizeof sp, "%s/okrp.sock", o.key_dir);   /* 跟前端默认一致 */
+            o.sock = sp;
+        } else o.sock = OKRP_DEFAULT_SOCK;
     }
     signal(SIGABRT, dbg_abrt);
     ok_log_open(o.log_file);

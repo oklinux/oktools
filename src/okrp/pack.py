@@ -31,7 +31,7 @@ import textwrap
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 DIST = os.path.join(ROOT, "dist")
-VERSION = "0.9.8"
+VERSION = "0.9.9"
 SRC_ITEMS = ["src", "include", "Makefile"]
 
 # 远端主机表放本地 hosts.json（不进仓库），格式见 hosts.example.json
