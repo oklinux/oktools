@@ -2,6 +2,7 @@
 #include "okrp.h"
 #include <dirent.h>
 #include <execinfo.h>
+#include <unistd.h>
 static void dbg_abrt(int sig){ void*b[40]; int n=backtrace(b,40); (void)sig; backtrace_symbols_fd(b,n,2); _exit(3); }
 #include <sys/types.h>
 
