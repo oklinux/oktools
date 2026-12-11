@@ -75,7 +75,11 @@ int ok_daemon_main(int argc, char **argv)
         else if (!strcmp(a, "--version")) { printf("okrpc %s\n", OKRP_VERSION); return 0; }
         else { fprintf(stderr, "未知参数：%s\n", a); return 2; }
     }
-    /* 配置就放在密钥目录里，启动时扫这一个目录；命令行不再多开关 */
+    /* 不带 --key-dir 就用默认目录（~/.okrp），配置也在这个目录里，启动时扫一遍 */
+    if (!o.key_dir || !o.key_dir[0]) {
+        static char base[400];
+        if (ok_local_dir(base, sizeof base) == 0) o.key_dir = base;
+    }
     if (!o.okr_dir && o.key_dir) o.okr_dir = o.key_dir;
     if (!o.sock) {
         const char *e = getenv(OKRP_SOCK_ENV);

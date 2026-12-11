@@ -692,7 +692,7 @@ static int handle(int fd, const char *req)
         memset(&tpl, 0, sizeof tpl);
         char role[16] = "client", nm[64] = "", cp[16] = "", sp[16] = "", un[16] = "";
         char sprt[16] = "", pub[8] = "", pbnd[64] = "", pport[16] = "";
-        char uid[64] = "", iid[64] = "", lsvr[128] = "";
+        char uid[64] = "", iid[64] = "";
         jget(req, "role", role, sizeof role);
         jget(req, "name", nm, sizeof nm);
         jget(req, "cport", cp, sizeof cp);
@@ -704,7 +704,6 @@ static int handle(int fd, const char *req)
         jget(req, "proxy_port", pport, sizeof pport);
         jget(req, "uid", uid, sizeof uid);
         jget(req, "iid", iid, sizeof iid);
-        jget(req, "link_server", lsvr, sizeof lsvr);
         if (strcmp(role, "client") && strcmp(role, "server"))
             return reply(fd, "{\"ok\":false,\"err\":\"role must be client or server\"}");
         if (!uid[0]) ok_uid(uid, sizeof uid);
@@ -722,7 +721,6 @@ static int handle(int fd, const char *req)
         snprintf(tpl.server_publish, sizeof tpl.server_publish, "%s", pub);
         snprintf(tpl.proxy_bind, sizeof tpl.proxy_bind, "%s", pbnd);
         snprintf(tpl.proxy_port, sizeof tpl.proxy_port, "%s", pport);
-        snprintf(tpl.link_server, sizeof tpl.link_server, "%s", lsvr);
         char seed[4096];
         if (ok_seed_issue(k, &tpl, seed, sizeof seed) != 0)
             return reply(fd, "{\"ok\":false,\"err\":\"issue failed\"}");

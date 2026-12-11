@@ -427,8 +427,9 @@ static int c_mksysd(void)
     if (n <= 0) snprintf(self, sizeof self, "%s", "okrpc");
     else self[n] = 0;
 
+    /* 正式跑法不带参数：sock 和密钥目录都用默认（~/.okrp），配置也在这个目录里 */
     char cmd[1400];
-    snprintf(cmd, sizeof cmd, "%s --sock %s --key-dir %s -f", self, g_sock, g_keydir);
+    snprintf(cmd, sizeof cmd, "%s -f", self);
 
     if (access("/run/systemd/system", F_OK) == 0) {
         const char *unit = "/etc/systemd/system/okrp.service";
