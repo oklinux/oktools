@@ -6,7 +6,7 @@
 #include <stdio.h>
 #include <sys/types.h>
 
-#define OKRP_VERSION "0.9.2"
+#define OKRP_VERSION "0.9.3"
 #define OKRP_KEYDIR_ENV "OKRP_KEY_DIR"
 #define OKRP_DEFAULT_KEY "id_ed25519"
 #define OKRP_SOCK_ENV "OKRP_CTL_SOCK"

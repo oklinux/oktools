@@ -408,7 +408,7 @@ static int okr_reg_has_client(void)
 }
 
 /* 遍历注册表里所有 client 配置的每条规则建隧道：首条进程内，其余 fork oneshot */
-static int cli_start_all(int fd)
+static int cli_start_all(int fd, const char *host, int sport)
 {
     char out[8192];
     size_t o = 0;
@@ -425,7 +425,12 @@ static int cli_start_all(int fd)
         ok_peer_t peers[32];
         int np = 0;
         char used[160] = "";
-        if (e->iid[0]) {
+        if (host && host[0] && sport > 0) {   /* 命令行给了目标地址：直接用它，不走 tracker */
+            snprintf(peers[0].ip, sizeof peers[0].ip, "%s", host);
+            peers[0].port = (uint16_t)sport;
+            np = 1;
+            snprintf(used, sizeof used, "cli");
+        } else if (e->iid[0]) {
             uint8_t h[20];
             ok_tracker_hash(e->iid, h);
             np = ok_tracker_any(h, 0, 2000, peers, 32, used, sizeof used);
@@ -1476,7 +1481,7 @@ static int handle(int fd, const char *req)
 
         /* 没显式指定配置、也没给本地端口：按注册表里所有 client 配置建 */
         if (!okfp[0] && !sdpath[0] && atoi(lp) <= 0 && okr_reg_has_client())
-            return cli_start_all(fd);
+            return cli_start_all(fd, host, atoi(sp));
 
         /* 命令行没给本地端口：按配置的每个 [port] 段逐条建 */
         if (OKRS && OKRS[0] && atoi(lp) <= 0) {

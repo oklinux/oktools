@@ -1,5 +1,5 @@
 #!/bin/sh
-# okrp — okrp 0.9.2 的单文件部署封装（纯 POSIX sh，不需要 Python）
+# okrp — okrp 0.9.3 的单文件部署封装（纯 POSIX sh，不需要 Python）
 #
 # 全部功能由同目录的 okrpc 单二进制完成：协议、加密、DHT、BT-DHT、TCP STUN、
 # 中继打洞、服务端/客户端转发、HTTP 代理、链路与流，以及守护化与开机自启。
