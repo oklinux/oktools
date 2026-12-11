@@ -174,8 +174,8 @@ int ok_jget(const char *json, const char *key, char *out, size_t cap)
     return 0;
 }
 
-/* 配置与密钥落盘目录：优先 OKRP_DIR；root 身份下优先系统级 /etc/okrp；其次 $HOME/.okrp；
-   再退到运行时目录和 /tmp。非 root 永远不写 /etc。 */
+/* 配置与密钥落盘目录：优先 OKRP_DIR；存在且可读写时优先系统级 /etc/okrp；其次 $HOME/.okrp；
+   再退到运行时目录和 /tmp。无权访问 /etc/okrp（非 root 常见）就自动回落，不报错。 */
 int ok_local_dir(char *out, size_t cap)
 {
     const char *env = getenv("OKRP_DIR");
@@ -184,7 +184,7 @@ int ok_local_dir(char *out, size_t cap)
         mkdir(out, 0700);
         return access(out, R_OK | W_OK | X_OK) == 0 ? 0 : -1;
     }
-    if (geteuid() == 0 && access("/etc/okrp", F_OK) == 0 &&
+    if (access("/etc/okrp", F_OK) == 0 &&
         access("/etc/okrp", R_OK | W_OK | X_OK) == 0) {
         snprintf(out, cap, "%s", "/etc/okrp");
         return 0;
