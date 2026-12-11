@@ -434,8 +434,7 @@ static int c_mksysd(void)
     mkdir(odir, 0755);
 
     char cmd[1400];
-    snprintf(cmd, sizeof cmd, "%s --sock %s --key-dir %s --okr-dir %s -f",
-             self, g_sock, g_keydir, odir);
+    snprintf(cmd, sizeof cmd, "%s --sock %s --key-dir %s -f", self, g_sock, g_keydir);
 
     if (access("/run/systemd/system", F_OK) == 0) {
         const char *unit = "/etc/systemd/system/okrp.service";
