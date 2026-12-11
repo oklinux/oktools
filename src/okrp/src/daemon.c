@@ -75,13 +75,8 @@ int ok_daemon_main(int argc, char **argv)
         else if (!strcmp(a, "--version")) { printf("okrpc %s\n", OKRP_VERSION); return 0; }
         else { fprintf(stderr, "未知参数：%s\n", a); return 2; }
     }
-    /* 开机要载的配置就放 key-dir 下的 auto/，不额外加开关：
-       目录在就扫，目录不在就什么都不载，命令行保持 --sock / --key-dir */
-    if (!o.okr_dir && o.key_dir && o.key_dir[0]) {
-        static char ad[600];
-        snprintf(ad, sizeof ad, "%s/auto", o.key_dir);
-        if (access(ad, F_OK) == 0) o.okr_dir = ad;
-    }
+    /* 配置就放在密钥目录里，启动时扫这一个目录；命令行不再多开关 */
+    if (!o.okr_dir && o.key_dir) o.okr_dir = o.key_dir;
     if (!o.sock) {
         const char *e = getenv(OKRP_SOCK_ENV);
         o.sock = (e && *e) ? e : OKRP_DEFAULT_SOCK;

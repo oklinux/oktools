@@ -427,12 +427,6 @@ static int c_mksysd(void)
     if (n <= 0) snprintf(self, sizeof self, "%s", "okrpc");
     else self[n] = 0;
 
-    /* 开机载入的配置放 <key-dir>/auto，只放本机该跑的那几份，
-       别的机器签发时留下的副本不进来，免得开机乱建隧道 */
-    char odir[600];
-    snprintf(odir, sizeof odir, "%s/auto", g_keydir);
-    mkdir(odir, 0755);
-
     char cmd[1400];
     snprintf(cmd, sizeof cmd, "%s --sock %s --key-dir %s -f", self, g_sock, g_keydir);
 
@@ -473,7 +467,7 @@ static int c_mksysd(void)
             if (symlink(t, p) != 0) {}
         }
     }
-    printf("无 systemd，已装 SysV %s（配置目录 %s）\n", initd, odir);
+    printf("无 systemd，已装 SysV %s\n", initd);
     return 0;
 }
 
