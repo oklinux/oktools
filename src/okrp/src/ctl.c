@@ -42,6 +42,7 @@ typedef struct {
     char path[512];
     char role[8];
     char uid[64], iid[64];
+    char srv[128];         /* [link] server=HOST:PORT */
     int nrule;
     okr_rule_t rule[OKR_MAX_RULE];
     char link_name[64];
@@ -108,6 +109,7 @@ static int okr_reg_add(const char *path, char *note, size_t ncap)
     snprintf(e->iid, sizeof e->iid, "%s", s.iid);
     snprintf(e->link_name, sizeof e->link_name, "%s", s.link_name[0] ? s.link_name : "c");
     snprintf(e->fp, sizeof e->fp, "%s", s.fingerprint);
+    snprintf(e->srv, sizeof e->srv, "%s", s.link_server);
 
     int bad = 0;
     if (!strcmp(s.role, "client")) {
@@ -399,6 +401,21 @@ static int cli_start_cfg(int fd, const char *path, const char *id, const char *h
 }
 
 
+/* 带配置启动（--okr / --okr-dir）时：role=server 的配置直接起监听。
+   客户端那条由 daemon 启动时 fork 的 cli start 负责。 */
+int ok_okr_auto_server(void)
+{
+    for (int i = 0; i < g_okrn; i++) {
+        okr_ent_t *e = &g_okr[i];
+        if (e->state == 2 || strcmp(e->role, "server")) continue;
+        if (e->server_port <= 0 || e->server_conflict) continue;
+        if (ok_srv_active()) return e->server_port;
+        int rc = ok_srv_start(e->server_port, "0.0.0.0");
+        if (rc == 0 || rc == -1) return e->server_port;
+    }
+    return -1;
+}
+
 /* 注册表里有没有 client 配置 */
 static int okr_reg_has_client(void)
 {
@@ -430,6 +447,23 @@ static int cli_start_all(int fd, const char *host, int sport)
             peers[0].port = (uint16_t)sport;
             np = 1;
             snprintf(used, sizeof used, "cli");
+        } else if (e->srv[0]) {   /* 配置里写了服务端地址：开机自启不依赖 tracker */
+            char h2[64] = "";
+            int p2 = 0;
+            const char *c = strchr(e->srv, ':');
+            if (c) {
+                size_t hl = (size_t)(c - e->srv);
+                if (hl >= sizeof h2) hl = sizeof h2 - 1;
+                memcpy(h2, e->srv, hl);
+                h2[hl] = 0;
+                p2 = atoi(c + 1);
+            }
+            if (h2[0] && p2 > 0) {
+                snprintf(peers[0].ip, sizeof peers[0].ip, "%s", h2);
+                peers[0].port = (uint16_t)p2;
+                np = 1;
+                snprintf(used, sizeof used, "conf");
+            }
         } else if (e->iid[0]) {
             uint8_t h[20];
             ok_tracker_hash(e->iid, h);
@@ -658,7 +692,7 @@ static int handle(int fd, const char *req)
         memset(&tpl, 0, sizeof tpl);
         char role[16] = "client", nm[64] = "", cp[16] = "", sp[16] = "", un[16] = "";
         char sprt[16] = "", pub[8] = "", pbnd[64] = "", pport[16] = "";
-        char uid[64] = "", iid[64] = "";
+        char uid[64] = "", iid[64] = "", lsvr[128] = "";
         jget(req, "role", role, sizeof role);
         jget(req, "name", nm, sizeof nm);
         jget(req, "cport", cp, sizeof cp);
@@ -670,6 +704,7 @@ static int handle(int fd, const char *req)
         jget(req, "proxy_port", pport, sizeof pport);
         jget(req, "uid", uid, sizeof uid);
         jget(req, "iid", iid, sizeof iid);
+        jget(req, "link_server", lsvr, sizeof lsvr);
         if (strcmp(role, "client") && strcmp(role, "server"))
             return reply(fd, "{\"ok\":false,\"err\":\"role must be client or server\"}");
         if (!uid[0]) ok_uid(uid, sizeof uid);
@@ -687,6 +722,7 @@ static int handle(int fd, const char *req)
         snprintf(tpl.server_publish, sizeof tpl.server_publish, "%s", pub);
         snprintf(tpl.proxy_bind, sizeof tpl.proxy_bind, "%s", pbnd);
         snprintf(tpl.proxy_port, sizeof tpl.proxy_port, "%s", pport);
+        snprintf(tpl.link_server, sizeof tpl.link_server, "%s", lsvr);
         char seed[4096];
         if (ok_seed_issue(k, &tpl, seed, sizeof seed) != 0)
             return reply(fd, "{\"ok\":false,\"err\":\"issue failed\"}");

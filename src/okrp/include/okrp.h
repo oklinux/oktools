@@ -6,7 +6,7 @@
 #include <stdio.h>
 #include <sys/types.h>
 
-#define OKRP_VERSION "0.9.4"
+#define OKRP_VERSION "0.9.5"
 #define OKRP_KEYDIR_ENV "OKRP_KEY_DIR"
 #define OKRP_DEFAULT_KEY "id_ed25519"
 #define OKRP_SOCK_ENV "OKRP_CTL_SOCK"
@@ -80,6 +80,7 @@ typedef struct {
     char name[64], cport[16], sport[16];
     char link_name[64];
     char link_id[128];     /* 对端 iid */
+    char link_server[128]; /* [link] server=HOST:PORT，开机建隧道时不用 tracker */
     char port_upnp[16];    /* [port] upnp：on/off 或外网端口，空=0 */
     char crypto[8];
     char mux[8];
@@ -309,6 +310,9 @@ int ok_mux_stream_close(int sid);
 void ok_mux_status(int *connected, int *encrypted, int *mux_ok, int *single_state, char *err, size_t cap);
 int ok_mux_ping(void);
 long ok_mux_last_rx(void);
+
+/* 带配置启动时按 role=server 的配置直接起监听，返回端口；没有则 -1 */
+int ok_okr_auto_server(void);
 
 /* ---------------- control ---------------- */
 /* daemon_opts_t 定义在下面，这里提前前置声明 */

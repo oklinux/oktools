@@ -24,6 +24,7 @@ static const char *usage =
     "  --key-dir DIR 密钥目录（默认 ~/.okrp）\n"
     "  --log FILE    日志文件（默认 stderr）\n"
     "  --okr FILE    启动时载入 .okr 配置\n"
+    "  --okr-dir DIR 启动时载入目录下全部 .okr，并按角色自动服务端/建隧道\n"
     "  --seed FILE   启动时载入签名种子（含 upnp 默认项）\n"
     "  -f, --foreground  前台运行（默认同前台，daemon 化交给 systemd）\n"
     "  -h, --help    显示帮助\n"
@@ -139,11 +140,25 @@ int ok_daemon_main(int argc, char **argv)
     if (has_rule) {
         pid_t p = fork();
         if (p == 0) {
-            execl("/proc/self/exe", "okrpc", "cli", "start", (char *)NULL);
+            /* 必须把本进程的 sock/key-dir 传下去，否则子进程连默认 /tmp 控制面 */
+            char *av[10];
+            int n = 0;
+            av[n++] = "okrpc";
+            av[n++] = "cli";
+            av[n++] = "start";
+            av[n++] = "--sock";
+            av[n++] = (char *)o.sock;
+            if (o.key_dir) { av[n++] = "--key-dir"; av[n++] = (char *)o.key_dir; }
+            av[n] = NULL;
+            execv("/proc/self/exe", av);
             _exit(0);
         }
         ok_log("info", "配置里有转发规则，已自动发起 cli start（pid=%d）", (int)p);
     }
+
+    /* server 角色的配置：自己把监听起来，开机不需要再手工 srv start */
+    int sport_auto = ok_okr_auto_server();
+    if (sport_auto > 0) ok_log("info", "按配置起服务端 0.0.0.0:%d", sport_auto);
 
     ok_log("info", "控制面就绪，等待客户端");
     int rc = ok_ctl_serve(lfd);
@@ -159,7 +174,8 @@ int main(int argc, char **argv)
     /* 找第一个非选项参数：有就是子命令模式，否则按守护参数启动 */
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--sock") || !strcmp(argv[i], "--key-dir") ||
-            !strcmp(argv[i], "--log") || !strcmp(argv[i], "--okr")) { i++; continue; }
+            !strcmp(argv[i], "--log") || !strcmp(argv[i], "--okr") ||
+            !strcmp(argv[i], "--okr-dir")) { i++; continue; }
         if (argv[i][0] != '-') return ok_cli_main(argc - 1, argv + 1);
         break;
     }

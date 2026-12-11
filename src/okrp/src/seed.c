@@ -88,6 +88,7 @@ static int parse_cfg(const char *text, ok_seed_t *s)
             else if (!strcmp(k, "crypto")) { copy_field(s->crypto, sizeof s->crypto, v); ok = 1; }
             else if (!strcmp(k, "mux")) { copy_field(s->mux, sizeof s->mux, v); ok = 1; }
             else if (!strcmp(k, "id")) { copy_field(s->link_id, sizeof s->link_id, v); ok = 1; }
+            else if (!strcmp(k, "server")) { copy_field(s->link_server, sizeof s->link_server, v); ok = 1; }
             else if (!strcmp(k, "sshkey")) {
                 uint8_t pub[32];
                 if (ok_parse_pubkey(v, strlen(v), pub) != 0) { rc = -1; break; }
@@ -144,6 +145,10 @@ int ok_seed_check(const ok_seed_t *s)
     if (!s->iid[0]) { ok_log("ERR", "缺少 iid"); return -1; }
     if (!strcmp(s->role, "client")) {
         if (!s->link_id[0]) { ok_log("ERR", "client 配置缺少 [link] id"); return -1; }
+        if (strcmp(s->link_id, s->iid) != 0) {
+            ok_log("ERR", "[link] id 必须等于服务端 iid（link=%s iid=%s）", s->link_id, s->iid);
+            return -1;
+        }
         if (!s->cport[0]) { ok_log("ERR", "client 配置缺少 [port] cport"); return -1; }
         if (s->server_port[0]) { ok_log("ERR", "client 配置不能有 [server] 段"); return -1; }
         int p = atoi(s->proxy_port);
@@ -253,6 +258,8 @@ int ok_seed_issue(const ok_key_t *k, const ok_seed_t *tpl, char *out, size_t cap
             tpl->server_publish[0] ? tpl->server_publish : "0",
             tpl->server_upnp[0] ? tpl->server_upnp : "0");
     } else {
+        char lk[200] = "";
+        if (tpl->link_server[0]) snprintf(lk, sizeof lk, "server=%s\n", tpl->link_server);
         n = snprintf(out, cap,
             "# okrp 客户端配置（seed3 / role=client：身份 + 指向服务端的规则）\n"
             "[seed]\n"
@@ -269,13 +276,14 @@ int ok_seed_issue(const ok_key_t *k, const ok_seed_t *tpl, char *out, size_t cap
             "sshkey=%s\n"
             "crypto=%s\n"
             "mux=%s\n"
+            "%s"
             "\n[port]\n"
             "name=%s\n"
             "cport=%s\n"
             "upnp=%s\n"
             "sport=%s\n",
             tpl->uid, tpl->iid, pub_ssh, fp, issued, sig_b64,
-            tpl->link_id, pub_ssh, crypto, mux,
+            tpl->link_id, pub_ssh, crypto, mux, lk,
             nm, tpl->cport[0] ? tpl->cport : "10022",
             up, tpl->sport[0] ? tpl->sport : "22");
         if (n >= 0 && (size_t)n < cap && tpl->proxy_port[0]) {

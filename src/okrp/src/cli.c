@@ -426,6 +426,17 @@ static int c_mksysd(void)
     ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
     if (n <= 0) snprintf(self, sizeof self, "%s", "okrpc");
     else self[n] = 0;
+
+    /* 开机载入的配置放 <key-dir>/auto，只放本机该跑的那几份，
+       别的机器签发时留下的副本不进来，免得开机乱建隧道 */
+    char odir[600];
+    snprintf(odir, sizeof odir, "%s/auto", g_keydir);
+    mkdir(odir, 0755);
+
+    char cmd[1400];
+    snprintf(cmd, sizeof cmd, "%s --sock %s --key-dir %s --okr-dir %s -f",
+             self, g_sock, g_keydir, odir);
+
     if (access("/run/systemd/system", F_OK) == 0) {
         const char *unit = "/etc/systemd/system/okrp.service";
         FILE *f = fopen(unit, "w");
@@ -434,9 +445,9 @@ static int c_mksysd(void)
                 "[Unit]\nDescription=okrp tunnel daemon (C)\nAfter=network-online.target\n"
                 "Wants=network-online.target\n\n"
                 "[Service]\nType=simple\nEnvironment=OKRP_CTL_SOCK=%s\nEnvironment=OKRP_KEY_DIR=%s\n"
-                "ExecStart=%s startsys\nRestart=always\nRestartSec=3\nLimitNOFILE=65535\n\n"
+                "ExecStart=%s\nRestart=always\nRestartSec=3\nLimitNOFILE=65535\n\n"
                 "[Install]\nWantedBy=multi-user.target\n",
-                g_sock, g_keydir, self);
+                g_sock, g_keydir, cmd);
         fclose(f);
         if (system("systemctl daemon-reload") != 0) {}
         if (system("systemctl enable --now okrp.service") != 0) {}
@@ -450,9 +461,9 @@ static int c_mksysd(void)
             "#!/bin/sh\n### BEGIN INIT INFO\n# Provides: okrp\n# Required-Start: $network\n"
             "# Default-Start: 2 3 4 5\n# Default-Stop: 0 1 6\n### END INIT INFO\n"
             "export OKRP_CTL_SOCK=%s\nexport OKRP_KEY_DIR=%s\n"
-            "case \"$1\" in\n  start) %s startsys >/dev/null 2>&1 & ;;\n"
+            "case \"$1\" in\n  start) %s >/dev/null 2>&1 & ;;\n"
             "  stop) %s stop ;;\n  restart) %s restart ;;\n  status) %s status ;;\nesac\n",
-            g_sock, g_keydir, self, self, self, self);
+            g_sock, g_keydir, cmd, self, self, self);
     fclose(f);
     chmod(initd, 0755);
     for (int lv = 2; lv <= 5; lv++) {
@@ -463,7 +474,7 @@ static int c_mksysd(void)
             if (symlink(t, p) != 0) {}
         }
     }
-    printf("无 systemd，已装 SysV %s\n", initd);
+    printf("无 systemd，已装 SysV %s（配置目录 %s）\n", initd, odir);
     return 0;
 }
 
