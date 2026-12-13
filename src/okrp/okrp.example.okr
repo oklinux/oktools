@@ -1,0 +1,28 @@
+# okrp 客户端配置（seed3 / role=client）
+# 放 /etc/okrp/xxx-client.okr，权限 0600；用 okrpc seed.issue --role client 签发
+[seed]
+ver=3
+role=client
+uid=example2uidabcde
+iid=example2iidab
+server_pub=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILJTmURKawZw3GQoGRyy3JL/rc5LoTDhoLvoGzzb7gJ8 okrp-example
+fingerprint=SHA256:NMPJMHQ9ZHkMdpUZthGpeF/dZ0ArCu5/7yuVoacnKPs
+issued=1700000000
+sig=REPLACE_ME
+
+[link]
+id=example2iidab
+sshkey=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILJTmURKawZw3GQoGRyy3JL/rc5LoTDhoLvoGzzb7gJ8 okrp-example
+crypto=1
+mux=1
+
+[port]
+name=ssh
+cport=10022
+upnp=0
+sport=22
+
+# 本地 HTTP 代理，不用就整段删掉
+# [proxy]
+# bind=127.0.0.1
+# port=18080

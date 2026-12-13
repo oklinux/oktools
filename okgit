@@ -1,0 +1,85 @@
+#!/bin/bash
+# okgit - 提交并推送（含凭据缓存；无图形界面也能安全运行）
+# 用法: okgit [remote]      remote 默认 origin
+
+remote=$1
+[ -z "$remote" ] && remote=origin
+
+CREDFILE=~/.git-credentials
+
+have_cred() { [ -s "$CREDFILE" ]; }
+
+cnf() {
+	f=~/.gituserpass$1
+	if [ -f "$f" ]; then
+		. "$f"
+		return 0
+	fi
+	# 已有全局凭据缓存，不再打扰用户
+	have_cred && return 0
+	echo "Git 用户名 / 密码或访问令牌（PAT）："
+	echo "  提示：GitHub 自 2021-08 起不再接受账号密码推送，须用 PAT 或 SSH 密钥；Gitee 仍支持密码。"
+	read U P
+	[ -z "$P" ] && return 1
+	if [ -n "$1" ]; then
+		echo "New Git Address:"
+		read g
+		[ -z "$g" ] && return 1
+		if git remote | grep -qx "$1"; then
+			git remote set-url "$1" "$g"
+		else
+			git remote add "$1" "$g"
+		fi
+	fi
+	( umask 077; tee <<gitcnf >"$f"
+U=$U
+P=$P
+g=$g
+gitcnf
+	)
+	return 0
+}
+
+pypass() {
+	[ -n "$DISPLAY" ] || return 1
+	python3 -c "import pynput" 2>/dev/null || return 1
+	tee <<pyfile >/tmp/typ.py
+#!/usr/bin/python3
+import os,sys,time
+from pynput.keyboard import Key,Controller
+jp=Controller()
+time.sleep(4)
+jp.type('$U')
+jp.press(Key.enter)
+jp.release(Key.enter)
+time.sleep(4)
+jp.type('$P')
+jp.press(Key.enter)
+jp.release(Key.enter)
+pyfile
+	python3 /tmp/typ.py &
+}
+
+case "$0" in
+	*/okgit|bin/*) ;;
+	*) [ "$(id -u)" = 0 ] && cp "$0" /bin/okgit && chmod +x /bin/okgit ;;
+esac
+
+cnf "$1" || exit 1
+
+# 远端为 GitHub 的 HTTPS 地址时给出提醒（账号密码方式已被 GitHub 停用）
+url=$(git remote get-url "$remote" 2>/dev/null)
+case "$url" in
+	*github.com*)
+		echo "注意：远端 $url 使用 HTTPS，GitHub 推送需 PAT 或 SSH 密钥，账号密码会被拒。"
+		echo "      可改用：git remote set-url $remote git@github.com:<用户>/<仓库>.git"
+		;;
+esac
+
+echo 请输入更改摘要
+read jl
+[ -z "$jl" ] && echo "摘要为空，退出" && exit 1
+git status
+git commit -m "$jl" || exit 1
+git config --global credential.helper store
+git push -u "$remote" master

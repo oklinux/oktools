@@ -1,0 +1,1123 @@
+#!/bin/bash
+#!/bin/bash
+
+mirapt() {
+startapt
+daoroot $1
+mkdir -p $ML/mirror-$JC/$FWQ
+
+if [ ! -z "$FWQ" -a ! -z "$DH" ];then
+mount -o bind $ML/$JC $ML/mirror-$JC/$FWQ
+JX="
+deb http://$FWQ/ $DH main restricted universe multiverse
+deb http://$FWQ/ $DH-security main restricted universe multiverse
+deb http://$FWQ/ $DH-updates main restricted universe multiverse
+deb http://$FWQ/ $DH-proposed main restricted universe multiverse
+deb http://$FWQ/ $DH-backports main restricted universe multiverse
+
+deb-src http://$FWQ/ $DH main restricted universe multiverse
+deb-src http://$FWQ/ $DH-security main restricted universe multiverse
+deb-src http://$FWQ/ $DH-updates main restricted universe multiverse
+deb-src http://$FWQ/ $DH-proposed main restricted universe multiverse
+deb-src http://$FWQ/ $DH-backports main restricted universe multiverse
+"
+fi
+
+for i in i386 amd64 ;do
+tee <<file>/etc/apt/mirror.list
+############# config ##################
+
+set base_path $ML/mirror-$JC
+set defaultarch $i
+set mirror_path  $ML/mirror-$JC
+set nthreads     25
+set _tilde 0
+
+$JX
+#
+clean http://$FWQ
+file
+if [ ! -f /usr/bin/apt-mirror ];then
+apt install apt-mirror;fi
+apt-mirror
+done
+umount $ML/mirror-$JC/$FWQ
+mkdir -p /home/okapps/.ftp/$JC
+chown -R okapps:okapps $ML
+chmod -R 755 $ML
+mkdir -p /home/okapps/.ftp/$JC
+for d in $(find $ML/mirror-$JC/ -name "*.deb") ;do
+[ -z "$(deblook $d)" -a -d "$ML/mirror-$JC" -a "$LX" == "app" ] && cp -rf $d /home/okapps/.ftp/$JC/
+done
+jlapt
+}
+
+xzdeb() {
+dq=$(pwd)
+debmc=""
+mkdir -p $ML/$JC/.look
+cd $ML/$JC/.look
+sd=/dev/shm/okapps-list.look
+[ ! -f $sd ]&&rm ./*Packages ./*.deb -rf
+echo "sleep 85533;rm $sd">$sd;sh $sd &
+echo "$JX"|while read ja jb jc jd je;do
+if [ ! -z "$jc" -a ! -z "$jd" ] ;then
+xzdeb1 "$jb/dists/$jc/$jd/binary-i386/Packages-$je"
+xzdeb1 "$jb/dists/$jc/$jd/binary-amd64/Packages-$je"
+xzdeb1 "$jb/dists/$jc/$jd/binary-mips64le/Packages-$je"
+xzdeb1 "$jb/dists/$jc/$jd/binary-arm64/Packages-$je"
+fi;done
+for i in $XZAPP ;do
+xzdeb1 $i
+done
+for c in *.down ;do
+case "$c" in
+*_*)
+b=$(echo "$c"|sed -e 's/_.*_//g')
+b=$(echo "$b"|sed -e 's/_.*.\.deb//g')
+mv "$c" "$b" ;;
+esac
+done
+down=1
+for c in *.down ;do
+if [ -f "$c" ];then
+cat "$c" >>down-$down.sh
+rm "$c" -rf
+down=$(expr $down + 1)
+[ "$down" == 6 ]&& down=1
+fi;done
+for c in down*.sh ;do
+if [ -f "$c" ];then
+echo "rm $c">>$c
+sh "$c" &
+fi;done
+cd "$dq"
+}
+
+
+deblook() {
+if [ ! -f "$ML/$JC/.look/look.list" ]; then
+ls $ML/$jc/.look/ |sed -e 's/\.look//g'>>"$ML/$JC/.look/look.list"
+rm $ML/$JC/.look/*.look;fi
+sed -i 's/\./-/g' "$ML/$JC/.look/look.list"
+l=$(basename "$1"|sed -e 's/\./-/g')
+lo=$(sed -n "/^$l/p" "$ML/$JC/.look/look.list")
+[ -z "$lo"  ]&&echo "$l">>"$ML/$JC/.look/look.list"
+[ ! -z "$lo" ] &&echo 1
+}
+
+xzdeb1() {
+case $1 in
+*--nodown--*)
+url=$(echo "$1"|sed -e 's:--nodown--.*::g')
+nodown=$(echo "$1"|sed -e 's/.*--nodown--//g')
+nodown="$(echo "$nodown"|sed -e 's:/: :g')"
+xzdeb1 "$url"
+nodown="";;
+dir-*|*-/-)
+preurl=$(echo "$1"|sed -e 's/dir-http/http/g')
+rrl=$(echo "$preurl"|sed -e 's:-/-.*:/:g')
+for name in [a-z] [0-9] lib[a-z] ;do
+kkdeblb=$(curl "$url"|sed -n ":$name/\":p"|\
+sed -e 's/.*href="//g' |\
+sed -e 's/\".*//g' |\
+sed -e 's/<.*//g' )
+for ci in $kkdeblb;do
+xzdeb1 $ib$ci-/-$ib
+done
+done ;;
+*-/-*)
+ia=$(echo $1|sed -e 's:.*-/-::g')
+ib=$(echo $1|sed -e 's:-/-.*:/:g')
+kkdeblb=$(curl $ib|sed -n "/$ia/p"|\
+sed -e 's/.*href="//g' |\
+sed -e 's/\".*//g' |\
+sed -e 's/<.*//g' )
+for ci in $kkdeblb;do
+xzdeb1 $ib$ci
+done ;;
+*/|deb-*)
+url=$(echo "$1"|sed -e 's/deb-http/http/g')
+deblb=$(curl "$url"|sed -n "/\.deb\"/p")
+deblb=$(echo "$deblb"|sed -e 's/deb".*/deb/g')
+deblb=$(echo "$deblb"|sed -e "s/.*href=\"//g")
+deblb=$(echo "$deblb"|sed -e "s/.*\"http/http/g")
+ia=""
+ic=$1
+xzdeb1 deb;;
+*/dists*)
+ia=$(echo $1|sed -e 's:.*Packages-::g')
+ib=$(echo $1|sed -e 's:Packages-.*:Packages:g')
+ic=$(echo $1|sed -e 's:/dists/.*:/:g')
+id=$(echo "$ib"|sed -e 's:[/|\:]:-:g')
+[ ! -f "$id" ] && curl "$ib" > "$id" 2>/dev/null
+for deblb in $(cat "$id"|sed -n "/Filename:/p"|\
+sed -e "s/Filename://g") ;do
+case $deblb in
+*/$ia*)xzdeb1 deb ;;
+esac
+done;;
+deb)
+echo $deblb >>$ML/.DEB.LIST
+cd $ML/$JC/.look
+for d in $deblb ;do
+case "$d" in
+*_ppc*|*_armhf*);;
+http*)c=$(basename $d)
+if [ -z "$(deblook "$c")" ] ;then
+echo "[ ! -f \"$c\" ] && wget -c -N \"$d\" && $0 $c">$c.down ;fi;;
+*)c=$(basename $d)
+for i in $nodown;do
+case "$c" in
+$i*)deblook "$c" ;;
+esac
+done
+if [ -z "$(deblook "$c")" ] ;then
+echo "[ ! -f \"$c\" ] && wget -c -N \"$ic$d\" && $0 $c">$c.down  ;fi;;
+esac
+done
+;;
+esac
+
+}
+
+
+yapt() {
+if [ ! -f /dev/shm/okapps.look ]; then
+echo >/dev/shm/okapps.look
+echo "正在生成$2软件包列表，请耐心等待。。。。。。"
+mkdir -p $1/$3-$2 ;cd $1
+mkdir -p deb-$2
+tee <<FXTXET>$3-$2/Release
+in: $MC
+Label: $MC
+Suite: $JC
+Version:$BB
+Codename: $3-$2/
+Description:　$MC $BB
+MD5Sum:
+FXTXET
+case $3 in
+os|apt)
+
+[ -z "$srcs" ] && dpkg-scansources . /dev/null >$3-$2/Sources.new &&\
+mv -f $3-$2/Sources.new  $3-$2/Sources && srcs=srcs
+
+dpkg-scanpackages --arch "$2" . /dev/null >$3-$2/Packages.new
+[ ! -z "$(cat $3-$2/Packages.new)" ]&&cp -rf  $3-$2/Packages.new  $3-$2/Packages
+cat $3-$2/Packages|gzip -c9>$3-$2/Packages.gz
+cat $3-$2/Sources|gzip -c9>$3-$2/Sources.gz
+apt-ftparchive release $3-$2 >>$3-$2/Release
+rm $3-$2/InRelease $3-$2/Release.gpg -rf
+;;
+*)
+dpkg-scanpackages deb-$2 /dev/null >$3-$2/Packages.new
+[ ! -z "$(cat $3-$2/Packages.new)" ]&&cp -rf  $3-$2/Packages.new  $3-$2/Packages
+cat $3-$2/Packages|gzip -c9>$3-$2/Packages.gz
+apt-ftparchive release $3-$2 >>$3-$2/Release
+rm $3-$2/InRelease $3-$2/Release.gpg -rf
+mkdir -p /home/okapps/.tmp/deb-$2
+mkdir -p .look
+mkdir -p info/$2
+for Y in $(ls deb-$2/);do
+name=$(echo $(dpkg-deb --info deb-$2/$Y|grep "Package:"|sed -e 's/.*://g'|tr -d '\r')|sed -e 's/ .*//g')
+dpkg-deb --info "deb-$2/$Y">"info/$2/$name"
+deblook "$Y" >/dev/null
+done
+SFYYD=000
+[ ! -z "$(cat $3-$2/Packages.new)" ]&& \
+sed -n '/Filename/p' $3-$2/Packages.new|while read a b;do
+case "$b" in
+*deb-*)
+[ "$SFYYD" == "000" ]&& mv deb-$2/* /home/okapps/.tmp/deb-$2
+SFYYD=111;;
+esac
+[ -f "/home/okapps/.tmp/$b" ] && mv -f /home/okapps/.tmp/$b deb-$2/
+done
+;;
+esac
+
+if [ ! -f "$3-$2/Release.gpg" ];then
+gpg -abs --default-key okapps -o $3-$2/Release.gpg $3-$2/Release
+gpg --clearsign --default-key okapps -o $3-$2/InRelease $3-$2/Release
+tar czf info.tgz info/ icons/
+yuan="deb http://$BJFWQ/$1 $3-$2/
+# deb-src http://$BJFWQ/$1 $3-$2/
+$yuan"
+echo 列表生成完毕！
+fi
+cd ..
+rm /dev/shm/okapps.look ;fi
+}
+
+jlapt() {
+if [ ! -e /usr/bin/dpkg-scanpackages ];then
+apt-get -y install dpkg-dev ;fi
+
+gpg  --export --default-key okapps -a >$JC/$JC-linux.pub
+if [ ! -f /etc/okapps.d/$JC-linux.sub ];then
+gpg --export-secret-keys --default-key okapps -a >/etc/okapps.d/$JC-linux.sub
+elif [ ! -f $HOME/.okapps-key.sub ];then
+cp /etc/okapps.d/$JC-linux.sub $HOME/.okapps-key.sub
+gpg --import /etc/okapps.d/$JC-linux.sub ;fi
+
+yuan=""
+scdeb /home/okapps/.ftp/$JC/*
+rm $JC/info -rf
+
+case $LX in
+os)
+if [ -d $JC/apt-amd64 ];then
+yapt $JC amd64 apt
+yapt $JC i386 apt
+else
+yapt $JC mips64el os
+yapt $JC loongarch64 os
+yapt $JC amd64 os
+yapt $JC i386 os ;fi
+list=/etc/apt/sources.list;;
+app)
+yapt $JC amd64 app
+yapt $JC i386 app
+yapt $JC arm64 app
+yapt $JC loongarch64 app
+yapt $JC loongson mips
+list=/etc/apt/sources.list.d/$JC.list;;
+esac
+tee <<rtf>$JC/$JC-apt.list
+#$ZZ desktop v$BB
+
+$yuan
+
+rtf
+case $JC in
+*-libs);;
+*)
+[ -f $JC-libs/$JC-libs-apt.list ]&& cat $JC-libs/$JC-libs-apt.list >>$JC/$JC-apt.list
+
+case $0 in
+./*|/bin/*)
+mkdir -p .deb/$JC
+tee <<shell>$JC-up-deb.sh
+#!/bin/bash
+if [ ! -f ~/.ssh/\$(basename \$0 ) ];then
+ssh-copy-id $SSHFWQ -p 22
+cp \$0 ~/.ssh/\$(basename \$0 ) ;fi
+for a in "\$@" ;do
+scp -P 22 \$a $SSHFWQ:/home/okapps/.ftp/$JC/\$(basename \$a);;
+done
+ssh $SSHFWQ bash okapps build &
+shell
+;;
+esac
+tee<<ttttt>$JC/install-$JC.sh
+#!/bin/bash
+cd /tmp
+wget http://$BJFWQ/$JC/$JC-apt.list
+wget http://$BJFWQ/$JC/$JC-linux.pub
+sudo mv -f $JC-apt.list $list
+sudo apt-key add $JC-linux.pub
+rm $JC-linux.pub
+apt update
+ttttt
+
+;;
+esac
+}
+
+scdeb() {
+cd "$DQML"
+[ "deb" == "$1" ] && scdeb $(ls ./*.deb)
+for a in $@ ;do
+if [ -f "$a" ];  then
+case $a in
+sign.*|signed_*|*_uos_*|org.*|com.*|cn.*)$0 rebuild $a;;
+*/sign.*|*/signed_*|*/org.*|*/com.*|*/cn.*)$0 rebuild $a;;
+esac
+name=$(echo $(dpkg-deb --info $a|grep "Package:"|sed -e 's/.*://g'|tr -d '\r')|sed -e 's/ .*//g')
+ver=$(echo $(dpkg-deb --info $a|grep "Version:"|sed -e 's/.*://g'|tr -d '\r')|sed -e 's/ .*//g')
+arch=$(echo $(dpkg-deb --info $a|grep "Architecture:"|sed -e 's/.*://g'|tr -d '\r'))
+case "$arch" in
+*x64*|*amd64*|*all*) cpu=amd64;;
+*ia32*|*i386*) cpu=i386;;
+*arm64*|*aarch64*) cpu=arm64;;
+*mips*) cpu=loongson;;
+*loongarch64*) cpu=loongarch64;;
+*)cpu=other ;;
+esac
+if [ ! -z "$cpu" ];then
+mkdir -p $ML/$JC/deb-$cpu
+mv "$a" $ML/$JC/deb-$cpu/"$name""_$ver""_$arch.deb"
+tubiao $ML/$JC/deb-$cpu/"$name""_$ver""_$arch.deb"
+fi ;fi ;done
+cd $ML
+}
+
+tubiao() {
+cd "$DQML"
+
+mkdir -p $ML/$JC/icons
+[ "1" == "$#" -a "icons" == "$1" ] &&tubiao $(ls $ML/$JC/deb-*/*.deb)
+for a in $@ ;do
+if [ -f "$a" ];  then
+name=$(echo $(dpkg-deb --info $a|grep "Package:"|sed -e 's/.*://g'|tr -d '\r')|sed -e 's/ .*//g')
+dpkg-deb -R "$a" tmp-$$
+for cc in $(find tmp-$$ -name *.desktop) ;do
+icon=$(basename “$(cat "$cc"|grep Icon|sed -e 's/Icon=//g')”)
+[ ! -z "$icon" ] &&for picon in $(find tmp-$$/ -name "$icon" ) ;do
+case "$picon" in
+*.xpm)cp "$picon" "$ML/$JC/icons/$name.xpn";;
+*.png)cp "$picon" "$ML/$JC/icons/$name.png";;
+*.svg)cp "$picon" "$ML/$JC/icons/$name.svg";;
+esac
+done;done
+rm tmp-$$  -rf
+fi;done
+
+}
+
+touos() {
+cd "$DQML"
+
+[ "1" == "$#" ] && touos $(ls ./)
+for a in $@ ;do
+if [ -f "$a" ];  then
+case $a in
+sign.*|signed_*|*_uos_*|org.*|com.*|cn.*|im.*) ;;
+*/sign.*|*/signed_*|*/org.*|*/com.*|*/cn.*|*im.*);;
+*.deb)name=$(echo $(dpkg-deb --info $a|grep "Package:"|sed -e 's/.*://g'|tr -d '\r')|sed -e 's/ .*//g')
+ver=$(echo $(dpkg-deb --info $a|grep "Version:"|sed -e 's/.*://g'|tr -d '\r')|sed -e 's/ .*//g')
+arch=$(echo $(dpkg-deb --info $a|grep "Architecture:"|sed -e 's/.*://g'|tr -d '\r'))
+[ -f "/etc/okapps.d/appid-$name" ] && . "/etc/okapps.d/appid-$name"
+[ -z "$appid" ]&& echo "请输入属性和组织名，如“com redflag-linux”" && read  aa ab
+[ ! -z "$ab" ] && appid="$aa.$ab" && echo "appid=$appid">"/etc/okapps.d/appid-$name"
+[ -z "$appid" ] && exit
+case "$arch" in
+*x64*|*amd64*) arch=amd64;;
+*ia32*|*i386*) arch=i386;;
+esac
+dpkg-deb -R $a uos-$$
+cd uos-$$
+data="opt/apps/$appid.$name"
+mkdir -p "$data/entries"
+mkdir -p "$data/files"
+tee <<appinfo>"$data/info"
+{
+	"appid": "$appid.$name",
+	"name": "$name",
+	"version": "$ver",
+	"arch": ["$arch"],
+	"permissions": {
+		"autostart": false,
+		"notification": false,
+		"trayicon": false,
+		"clipboard": false,
+		"account": false,
+		"bluetooth": false,
+		"camera": false,
+		"audio_record": false,
+		"installed_apps": false
+	}
+}
+appinfo
+cat $(find usr/share -name "*.desktop")|grep Exec |while read ename a c d;do
+ename=$(basename $(echo $ename|sed -e 's/Exec=//g'))
+edir=$(dirname $(echo $ename|sed -e 's/Exec=//g'))
+tee <<bashfile>$data/files/run-$ename
+#!/bin/sh
+LD_LIBRARY="/$data/files:/$data/files/lib:\$LD_LIBRARY"
+LD_LIBRARY_DIR="$data/files:/$data/files/lib:\$LD_LIBRARY_DIR"
+export LD_LIBRARY
+export LD_LIBRARY_DIR
+
+"/$data/files/$ename" \$@
+bashfile
+chmod +x $data/files/run-$ename
+case $edir in
+.)[ -f "usr/bin" ] &&mv -f "usr/bin"/* "$data/files/" ;;
+*)mv -f "$edir"/* "$data/files/";;
+esac
+for bb in  opt/*/$name usr/share/*/$name usr/lib/*/$name ;do
+[ -f "$bb" ] && mv -f $(dirname $bb)/* "$data/files/" && rm -rf $(dirname $bb)
+done
+[ -d "usr/lib" ] &&mv -f "usr/lib" "$data/files/"
+[ -d "usr/lib64" ] &&mv -f "usr/lib64" "$data/files/"
+[ -d  "usr/share/doc" ] && mv -f usr/share/doc "$data/files/"
+mv -f usr/share/applications usr/share/autostart "$data/entries/" 2>/dev/null
+for cc in $(find $data/entries -name *.desktop) ;do
+ccc="$(dirname $cc)/$appid.$name.desktop"
+[ -f "$cc" ] && mv "$cc" "$ccc"
+sed -i '/StartupNotify/d' "$ccc"
+for ee in GNOME GTK QT Gnome ;do
+sed -i "s/$ee;//g" "$ccc" ;done
+chmod +x "$ccc"
+sed -i "s:Exec.*$eame.:Exec=/$data/files/run-$ename %U:g" $ccc
+icon=$(basename $(cat "$ccc"|grep Icon|sed -e 's/Icon=//g'))
+dicon="$data/entries/icons/hicolor";mkdir -p "$dicon"
+for dd in usr/share/icons usr/share/p* ;do
+[ -d "$dd" -a ! -z "$icon" ] && picon=$(find $dd/ -name $icon* |sed -n '1p')
+[ ! -z "$picon" ] &&mv "$picon" "$dicon" && sed -i "s:Icon=.*:Icon=/$dicon/$(basename $picon):g" $ccc
+done
+done
+done
+rm usr etc -rf
+sed -i "s/Package:.*/Package: $appid.$name/g" DEBIAN/control
+sed -i "s/Architecture:.*/Architecture: $arch/g" DEBIAN/control
+sed -i "s/$arch/$arch/g" DEBIAN/control
+cd ..
+dpkg-deb -b uos-$$ "$appid.$name""_$ver""_uos_$arch.deb"
+rm uos-$$ -rf ;;
+esac
+fi;done
+
+
+}
+
+relib() {
+libdeb="
+$ML/$JC/deb-*/libqtcore4*deb
+$ML/$JC/deb-*/libqtgui4*deb
+$ML/$JC/deb-*/libqtdbus4*deb
+$ML/$JC/deb-*/qdbus_*deb
+$ML/$JC/deb-*/qt4-*deb
+$ML/$JC/deb-*/libqt4-*deb"
+case $JC in
+*-libs)
+jlapt
+for lib in $libdeb ;do
+if [ -f "$lib" ];then
+dpkg-deb -R "$lib" rebuild-$$
+tarlib=$(basename "$lib")
+cd rebuild-$$
+case "$lib" in
+
+*qtcore4*)
+rm DEBIAN/conffiles DEBIAN/md5sums DEBIAN/symbols -rf
+[ ! -f usr/$tarlib.tar ]&& tar cf usr/$tarlib.tar etc/xdg usr/lib/*-linux-gnu/qt-default
+rm etc/xdg usr/lib/*-linux-gnu/qt-default -rf ;;
+*qtdbus4*)
+sed -i  '/Breaks:/d' DEBIAN/control
+sed -i  '/Replaces:/d' DEBIAN/control ;;
+esac
+sed -i  's/[0-9]ubuntu/8/g' DEBIAN/control
+sed -i  's/dfsg-../dfsg-50/g' DEBIAN/control
+sed -i  '/Original-Maintainer/d' DEBIAN/control
+echo "Original-Maintainer:chenoukan@qomogoo.org">> DEBIAN/control
+cd ..
+mv "$lib" "/home/okapps/.tmp"
+dpkg-deb -b rebuild-$$ "$lib"
+rm rebuild-$$ -rf
+fi
+done
+jlapt 2>/dev/null ;;
+esac
+}
+
+zhdeb() {
+cd "$DQML"
+if [ -f "$1" ];then
+dpkg-deb -R "$1" rebuild-$$
+cd rebuild-$$
+mkdir -p usr/share/applications
+sed -i  's/deepin-elf-verify[^\,]*\,//g' DEBIAN/control
+sed -i  's/deepin-elf-verify[^\,]*//g' DEBIAN/control
+[ -d  opt ] && for cc in $(find opt/ -name *.desktop) ;do
+icon=$(basename $(cat "$cc"|grep Icon|sed -e 's/Icon=//g'))
+for dd in opt/apps/*/entries/icons ;do
+[ -d "$dd" -a ! -z "$icon" ] && picon=$(find $dd/ -name $icon* |sed -n '1p')
+[ ! -z "$picon" ] && sed -i "s:Icon=.*:Icon=/$picon:g" $cc
+[ -f "$cc" ] && cp "$cc" usr/share/applications/ -rf
+
+done
+done
+cd ..
+mv "$1" "/home/okapps/.tmp"
+dpkg-deb -b rebuild-$$ "$1"
+rm rebuild-$$ -rf
+fi
+}
+zhdebarch() {
+cd "$DQML"
+clonegit
+exec="/var/down/electron-okmips.tgz"
+pname=$(echo "$1"|sed -e 's/amd64//g')
+pname=$(echo "$pname"|sed -e 's/.deb/mips64el.deb/g')
+if [ -f "$exec" ]; then
+[ ! -f /usr/bin/alien ]&& apt install alien
+if [ -f "$1" ];then
+dpkg-deb -R "$1" rebuild-$$
+cd rebuild-$$
+path=$(pwd)
+mkdir -p tmp
+mkdir -p usr/bin
+mkdir -p usr/share/applications
+sed -i  's/deepin-elf-verilf//g' DEBIAN/control
+sed -i  's/amd64/mips64el/g' DEBIAN/control
+dira=$(dirname $(find . -name resources))
+if [ -d "$dira/resources" ];then
+cd tmp
+tar xzf "$exec"
+cd $(ls)
+patha=$(pwd)
+cd "$path"
+mkdir -p usr/share
+[ -d opt/apps ] && cp $(find opt/apps/ -name "entries")/* usr/share/ -rf
+cat $(find usr/share -name "*.desktop")|grep Exec |while read ename a c d;do
+ename=$(basename $(echo $ename|sed -e 's/Exec=//g'))
+tee <<bashfile>usr/bin/$ename
+#!/bin/sh
+/$dira/$ename \$@
+bashfile
+chmod +x usr/bin/$ename
+if [ -f "$patha/runelectron" ]; then
+mv "$patha/runelectron" "$patha/$ename"
+else
+mv "$patha/electron" "$patha/$ename" ;fi
+break;done
+cp -rf "$dira/resources/app"* "$patha/resources"
+rm "$dira"/* -rf
+mv -f $patha/* $dira/
+rm -rf tmp
+else
+cd ..
+rm rebuild-$$ -rf
+exit
+fi
+cd ..
+dpkg-deb -b rebuild-$$ "$pname"
+alien -r --scripts "$pname"
+cnf rkpkg
+rm rebuild-$$ -rf
+fi;fi
+exit
+}
+
+
+rkpkg()  {
+mkdir -p $ML/$JC/rpm-loogson
+mv *mips64el.rpm $ML/$JC/rpm-loogson/
+scdeb "$pname"
+}
+pkginfo() {
+info=$(sed -n "/\"$1\"/p" package.json|sed -e "s/.*$1.*://")
+if [ -z "$info" ];then
+echo "请输入$1的内容："
+read info
+[ -z "$info" ]&& pkginfo "$1"
+sed -i "/\"name\"/a 		\"$1\": \"$info\"," package.json
+fi
+echo $info|tr -d \",
+}
+
+buildcfg() {
+name=$(pkginfo name)
+appver=$(pkginfo version)
+author=$(pkginfo author)
+desc=$(pkginfo description)
+lice=$(pkginfo license)
+}
+
+dtname() {
+echo 请输入你的应用的名称，如“酷猫应用商店”
+read mc && [ -z "$mc" ] && echo "不能为空，请重新输入。" &&dtname
+echo 请把你的应用图标放到$(pwd)/icons目录下。。。
+}
+
+
+mkdesk() {
+if [ ! -f "$name.desktop" ]; then
+dtname
+echo "请选择你的应用软件出现在开始菜单的哪个子项中？
+1，办公  2，工具  3，互联网、网络  4，多媒体、影音
+可以键入相应的数字进行选择："
+read ty
+case "$ty" in
+1) type=Office ;;
+2) type=Utility ;;
+3) type=Netwrok ;;
+4) type="Player;Video;Audio" ;;
+5) type=Develop ;;
+6) type=Game ;;
+esac
+for icon in icons/* icon* ;do
+if [ -f "$icon" ]; then
+echo 没有找到图标文件,如需要请编辑$name.desktop文件
+fi
+tee <<desk>$name.desktop
+[Desktop Entry]
+Name=$mc
+Icon=/opt/$name/$icon
+Comment="$desc"
+GenericName=$mc
+Exec="/usr/bin/$name"
+Categories=GNOME;$type;
+StartupNotify=true
+Terminal=false
+Type=Application
+X-GNOME-Autostart-Delay=10
+desk
+break;done;fi
+}
+
+down_e() {
+if [ ! -f "/var/down/electron-$arch.zip" ]; then
+daoroot
+mkdir -p /var/down
+case "$arch" in
+x64|arm64|ia32)
+! wget -O "/var/down/electron-$arch.zip" \
+https://mirrors.huaweicloud.com/electron/$ver/electron-v$ver-linux-$arch.zip &&\
+! wget -O "/var/down/electron-$arch.zip" \
+https://github.com/electron/electron/releases/download/v$ver/electron-v$vr-linux-$arch.zip &&\
+rm "/var/down/electron-$arch.zip" && exit ;;
+mip64el)
+! wget -O "/var/down/electron-$arch.zip" \
+https://mirrors.huaweicloud.com/electron/1.8.8/electron-v1.8.8-linux-mips64el.zip &&\
+! wget -O "/var/down/electron-$arch.zip" \
+https://github.com/electron/electron/releases/download/v1.8.8/electron-v1.8.8-linux-$arch.zip &&\
+rm "/var/down/electron-$arch.zip" && exit ;;
+okmips)clonegit ;;
+*)exit ;;
+esac
+fi
+}
+
+down_n() {
+if [ ! -f "/var/down/nwjs-$arch.tar.gz" -o  ! -f "/var/down/nwjs-$arch.zip" ]; then
+daoroot
+mkdir -p /var/down
+case "$arch" in
+x64|arm64|ia32)
+! wget -O "/var/down/nwjs-$arch.tar.gz" \
+https://mirrors.huaweicloud.com/nwjs/v$ver/nwjs-v$ver-linux-$arch.tar.gz &&\
+! wget -O "/var/down/nwjs-$arch.tar.gz" \
+https://github.com/nwjs/nw.js/releases/download/v$ver/nwjs-v$vr-linux-$arch.tar.gz &&\
+rm "/var/down/nwjs-$arch.tar.gz" && \
+! wget -O "/var/down/nwjs-$arch.zip" \
+https://mirrors.huaweicloud.com/nwjs/v$ver/nwjs-v$ver-linux-$arch.zip &&\
+! wget -O "/var/down/nwjs-$arch.zip" \
+https://github.com/nwjs/nw.js/releases/download/v$ver/nwjs-v$vr-linux-$arch.zip   &&\
+rm "/var/down/nwjs-$arch.zip" && exit ;;
+okmips)clonegit ;;
+*)exit ;;
+esac
+fi
+}
+clonegit() {
+if [ ! -f "/var/down/electron-okmips.tgz" ];then
+daoroot
+! type -p git &&apt install git
+mkdir -p /var/down
+git clone https://gitee.com/oklinux/webdevelop /tmp/develop
+for f in /tmp/develop/electron/electron*.tgz ;do
+cp -rf "$f" /var/down/electron-okmips.tgz
+done
+for f in /tmp/develop/nwjs/nwjs*.tgz ;do
+cp -rf "$f" /var/down/nwjs-okmips.tgz
+done
+rm  tmp/develop -rf
+fi
+
+}
+jiaya() {
+if [ -f "$1.zip" ] ;then
+! unzip "$1.zip"  >/dev/null && rm "$1.zip" &&exit
+elif [ -f "$1.tgz" ] ;then
+! tar xzf "$1.tgz" &&rm "$1.tgz" &&exit
+elif [ -f "$1.tar.gz" ] ;then
+! tar xzf "$1.tar.gz" &&rm "$1.tar.gz" &&exit
+else
+exit
+fi
+}
+
+buildnw() {
+cd "$DQML"
+if [ -f package.json ];then
+rm "build/$arch" -rf
+buildcfg
+mkdesk
+mkdir -p "build/$arch/opt/$name"
+for i in $(ls) ;do
+case "$i" in
+build) ;;
+*) cp -rf $i "build/$arch/opt/$name" ;;
+esac
+done
+cd "build/$arch/opt/$name"
+jiaya /var/down/nwjs-$arch
+for nw in nwjs-*/nw ;do
+tee <<shtxt>$nnae
+#!.bin/bash
+cd /opt/$name
+$nw . "\$@"
+shtxt
+chmod +x $name
+done
+mkdir -p ../../usr/bin
+mkdir -p ../../usr/share/applications
+cp $name ../../usr/bin
+cp $name.desktop ../../usr/share/applications
+cd ../../../
+else
+echo 当前目录下没有package.json文件,请核对...
+exit 3
+fi
+}
+
+
+builde() {
+cd "$DQML"
+if [ -f package.json ];then
+rm "build/$arch" -rf
+buildcfg
+mkdesk
+mkdir -p "build/$arch/opt/$name/resources/app"
+for i in $(ls) ;do
+case $i in
+build) ;;
+*.desktop|icons) cp -rf $i "build/$arch/opt/$name";;
+*) cp -rf $i "build/$arch/opt/$name/resources/app" ;;
+esac
+done
+cd "build/$arch/opt/$name"
+jiaya /var/down/electron-$arch
+for el in electron* ;do
+[ -d "$el" ]&&cp -rf $el/* . &&\
+rm $el -rf ;done
+if [ -f "runelectron" ]; then
+mv "runelectron" "$name"
+else
+mv "electron" "$name" ;fi
+chmod +x $name
+mkdir -p ../../usr/bin
+mkdir -p ../../usr/share/applications
+ln -sf /opt/$name/$name ../../usr/bin
+cp $name.desktop ../../usr/share/applications
+cd ../../../
+else
+echo 当前目录下没有package.json文件,请核对...
+exit 3
+fi
+}
+
+builddeb() {
+cd "$DQML"
+if [ ! -d /tmp/build-$arch/DEBIAN ];then
+mkdir -p /tmp/build-$arch/DEBIAN
+cp -rf build/$arch/* /tmp/build-$arch/
+tee <<debcontrol>/tmp/build-$arch/DEBIAN/control
+Package: $name
+Version: $appver
+Architecture: $debarch
+Maintainer: $author
+Pre-depends: 
+Depends: 
+Recommends: 
+Installed-Size: 0
+Section: net
+Priority: extra
+Suggests:
+Provides: 
+Description: $desc
+debcontrol
+dpkg-deb -b /tmp/build-$arch build/"$name"_"$appver"_"$debarch".deb
+rm -rf /tmp/build-$arch
+fi
+}
+
+
+buildpkg() {
+for cs in $1 $2 $3 $4 ;do
+case $cs in
+amd64|x64|x86)arch=x64 debarch=amd64 rpmarch=x86_64 ;;
+arm64)arch=arm64 debarch=arm64 rpmarch=aarch64 ;;
+mips64el)arch=mips64el debarch=mips64el rpmarch=mipsh64el ;;
+okmips)arch=okmips debarch=mips64el rpmarch=mipsh64el
+clonegit ;;
+*0.*|*1.*|*2.*|*3.*|*4.*|*5.*|*6.*|*7.*|*8.*|*9.*) ver=$2 ;;
+deb|rpm)pkg=$2 ;;
+e|electron)ui=e ;;
+n|nwjs)ui=n ;;
+esac
+done
+
+if [ "$ui" == e ] ;then
+[ -z "$ver" ] && ver=11.0.0
+[ -z "$arch" ] && for a in x64 arm64 mips64el ;do
+buildpkg  $1 $a deb ;done
+down_e
+builde
+builddeb
+elif [ "$ui" == n ] ;then
+[ -z "$ver" ] && ver=0.53.0
+[ -z "$arch" ] && for a in x64 okmips ;do
+buildpkg  $1 $a deb ;done
+down_n
+buildn
+builddeb
+fi
+}
+
+startapt() {
+if  [ ! -d "$ML" ]; then
+daoroot
+mkdir -p  $ML
+mkdir -p /home/okapps/.ftp/$JC
+chown -R okapps:okapps $ML &
+chmod -R 755 $ML &
+if [ -d /etc/nginx/vhost ];then
+httpcnf=/etc/nginx/vhost/apt-$JC.conf
+elif [ -d /etc/nginx/conf ];then
+httpcnf=/etc/nginx/conf/apt-$JC.conf
+else
+httpcnf=/etc/okapps-.d/$JC-nginx.conf;fi
+tee <<nginxcf>$httpcnf
+server
+    {
+        listen $DK;
+        listen [::]:$DK;
+        server_name $BJFWQ;
+        root $ML;
+
+        location / {
+            autoindex on;
+            autoindex_exact_size off;
+            autoindex_localtime on;
+        }
+
+        location ~ .*\.(gif|jpg|jpeg|png|bmp|swf)$
+        {
+            expires      30d;
+        }
+
+        location ~ .*\.(js|css)?$
+        {
+            expires      12h;
+        }
+
+        access_log off;
+    }
+nginxcf
+fi
+}
+
+startinst() {
+tee <<service>/etc/init.d/okapps
+#!/bin/bash
+### BEGIN INIT INFO
+# Provides:          okapps
+# Required-Start:    \$remote_fs \$syslog
+# Required-Stop:     \$remote_fs \$syslog
+# Default-Start:     2 3 4 5
+# Default-Stop:      1
+# Short-Description: OKApp
+# Description:       Auto Start PPTP VPN By sjchenkan
+### END INIT INFO
+export PATH=/bin:/sbin:$PATH
+
+zidong() {
+okapps ftp &
+while [ k == k ];do
+case \$(date +%d) in
+*5|*1|*8) okapps down &
+sleep 3600 ;;
+esac
+case \$(date +%H) in
+*1|*6)
+sudo -u okapps okapps build & ;;
+esac
+sleep 3600
+done
+}
+
+case "\$1" in
+start) zidong 2>&1 >/tmp/okapps.log & ;;
+stop) echo not stop ;;
+esac
+service
+
+chmod +x /etc/init.d/okapps
+if [ -x /sbin/chkconfig ];then
+chkconfig okapps on
+elif [ -f /usr/sbin/update-rc.d ];then
+update-rc.d okapps start 80 2 3 4 5 . stop 80 1 .
+update-rc.d okapps enable
+elif type -p systemctl ;then
+systemctl enable okapps ;fi
+useradd okapps -m -s /bin/nologin
+mkdir -p /etc/okapps.d
+case "$0" in
+/*)cp "$0" /bin/okapps ;;
+*)cp "$DQML/$0" /bin/okapps ;;
+esac
+chmod +x /bin/okapps
+chmod -R +w /home/okapps
+chown -R okapps:okapps /home/okapps
+apt install -y python3-pip
+pip3 install pyftpdlib
+if [ ! -f /etc/okapps.d/pw.cnf ];then
+
+tee<<PASCNF>/etc/okapps.d/pw.cnf
+$$apps
+$$apps
+PASCNF
+fi
+passwd okapps</etc/okapps.d/pw.cnf
+}
+
+zidong() {
+export HOME=/home/okapps
+chmod -R 777 $ML
+okftp
+while [ k == k ];do
+case $(date +%d) in
+*5|*1|*8) xzdeb &
+sleep 3600 ;;
+esac
+case $(date +%H) in
+*1|*6)
+sudo -u okapps $0 build 2>&1 >>/tmp/okapps.log &;;
+esac
+sleep 3600
+done
+}
+
+okftp() {
+mkdir -p /home/okapps/.ftp
+if [ -f /etc/okapps.d/.ftp.cnf ];then
+. /etc/okapps.d/.ftp.cnf
+else
+echo FTP user amd password:
+read yonghu mima
+[ -z "$mima" ] && okftp
+duankou=8501
+tee <<cnf>/etc/okapps.d/.ftp.cnf
+yonghu=$yonghu
+mima=$mima
+duankou=8501
+cnf
+fi
+
+
+tee <<pyftp>/tmp/pyftp.py
+import os
+from pyftpdlib.authorizers import DummyAuthorizer
+from pyftpdlib.handlers import FTPHandler
+from pyftpdlib.servers import FTPServer
+
+def main():
+    authorizer = DummyAuthorizer()
+    authorizer.add_user('$yonghu', '$mima', '/home/okapps/.ftp', perm='elradfmwM')
+    authorizer.add_anonymous(os.getcwd())
+
+    # Instantiate FTP handler class
+    handler = FTPHandler
+    handler.authorizer = authorizer
+    address = ('', $duankou)
+    server = FTPServer(address, handler)
+
+    # set a limit for connections
+    server.max_cons = 256
+    server.max_cons_per_ip = 5
+    # start ftp server
+    server.serve_forever()
+
+if __name__ == '__main__':
+    main()
+pyftp
+sudo -u okapps python3 /tmp/pyftp.py &
+
+}
+qklb() {
+echo > "$ML.LIST"
+}
+
+upfwq() {
+cd $ML
+if [ -f ./.up.look ]; then
+exit ; fi
+echo >./.up.look
+if [ ! -f ~/.ssh/$(basename $0 ) ];then
+ssh-copy-id ck@103.235.222.153 -p 22
+cp $0 ~/.ssh/$(basename  $0 ) ;fi
+ssh ck@103.235.222.153 rm $ML2/deb-*/*
+scp -r $ML/$JC/* ck@103.235.222.153:$ML2/
+rm ./.up.look
+}
+
+cnf() {
+for cnf in /etc/okapps.d/okapps* $ML/.okapps* ;do
+if [ -f $cnf ];then
+. $cnf
+[ ! -d "$ML" ]&& startapt
+$1 $2
+sleep 3
+fi
+done
+}
+
+daoroot() {
+if [ $(id -u) != 0 ];then
+cd "$DQML"
+echo Sudo Password?
+read mm
+echo "$mm"|sudo -S bash "$0" "$@"
+exit
+fi
+}
+
+if [ -f /etc/okapps ];then
+. /etc/okapps
+else
+daoroot
+tee <<okcnf>/etc/okapps
+MC=OKLinux
+JC=lroapps
+LX=app
+ZZ=okapps
+BB=2.0
+FWQ=
+TB=n
+DH=
+BJFWQ=okapps.oukan.online
+SSHFWQ="okapps@oukan.online"
+DK=80
+ML2=/home/wwwroot/$BJFWQ
+ML=/home/wwwroot/akapps
+JX="
+
+"
+XZAPP="
+
+"
+okcnf
+. /etc/okapps
+mkdir -p /etc/okapps.d
+[ ! -f /etc/okapps.d/okapps ] && cp /etc/okapps /etc/okapps.d/okapps
+fi
+DQML=$(pwd)
+[ -f ~/.gpgkeycnf ]&& . ~/.gpgkeycnf
+[ -d $ML ] && cd $ML
+
+
+case $1 in
+setup)daoroot $1;startinst;;
+deb|*.deb) cnf scdeb "$@" ;;
+mips)zhdebarch $2 & ;;
+jicons) cnf tubiao "$@" ;;
+mips)zhdebarch $2 & ;;
+uos) touos "$@" ;;
+build) cnf jlapt $2 & ;;
+rebuild)zhdeb "$2";;
+relib) cnf relib ;;
+n|nwjsd)buildpkg n $2 $3 $4 ;;
+e|electron)buildpkg e $2 $3 $4 ;;
+down)cnf qklb
+cnf xzdeb $2 & ;;
+tb) cnf mirapt $2 & ;;
+look) cnf deblook $2 & ;;
+auto) cnf zidong & ;;
+ftp) okftp "$@";;
+esac
+
