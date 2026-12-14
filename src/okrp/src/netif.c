@@ -215,7 +215,7 @@ static int ipv4_is_public(const char *ip)
 }
 
 static char g_eg_name[32], g_eg_ip[32];
-static int g_eg_ready;
+static int g_eg_ready, g_eg_pub;
 
 /* 选出口网卡：物理网卡优先，带公网地址的优先；ppp 只在地址确为公网时才参选。
    结果缓存一次；OKRP_IFACE 可强制指定（给调试用，不需要就不填）。 */
@@ -224,6 +224,7 @@ int ok_netif_egress(char *name, size_t ncap, char *ip, size_t icap)
     if (!g_eg_ready) {
         g_eg_ready = 1;
         g_eg_name[0] = g_eg_ip[0] = 0;
+        g_eg_pub = 0;
         ok_if_t ifs[16];
         int n = ok_netif_list(ifs, 16);
         const char *forced = getenv("OKRP_IFACE");
@@ -231,6 +232,7 @@ int ok_netif_egress(char *name, size_t ncap, char *ip, size_t icap)
             for (int i = 0; i < n; i++)
                 if (!strcmp(ifs[i].name, forced)) { snprintf(g_eg_ip, sizeof g_eg_ip, "%s", ifs[i].addr); break; }
             snprintf(g_eg_name, sizeof g_eg_name, "%s", forced);
+            g_eg_pub = ipv4_is_public(g_eg_ip);
             ok_log("info", "出口网卡按 OKRP_IFACE 固定为 %s%s%s", g_eg_name,
                    g_eg_ip[0] ? " " : "", g_eg_ip);
         } else {
@@ -251,6 +253,7 @@ int ok_netif_egress(char *name, size_t ncap, char *ip, size_t icap)
             if (best >= 0) {
                 snprintf(g_eg_name, sizeof g_eg_name, "%s", ifs[best].name);
                 snprintf(g_eg_ip, sizeof g_eg_ip, "%s", ifs[best].addr);
+                g_eg_pub = why_public;
                 ok_log("info", "出口网卡 %s %s（%s，%s）", g_eg_name, g_eg_ip,
                        why_kind == 1 ? "物理口" : "ppp",
                        why_public ? "带公网地址" : "私网地址");
@@ -271,6 +274,15 @@ int ok_netif_egress(char *name, size_t ncap, char *ip, size_t icap)
     if (name && ncap) snprintf(name, ncap, "%s", g_eg_name);
     if (ip && icap) snprintf(ip, icap, "%s", g_eg_ip);
     return g_eg_name[0] ? 0 : -1;
+}
+
+/* 选中的出口地址本身是不是公网地址。绑源地址只在公网口上做：私网口绑源会把落到
+   本机其它地址的入包挡在门外（比如 GNB 隧道的 10.80.x），得不偿失。 */
+int ok_netif_egress_public(void)
+{
+    char n[32] = "", i[32] = "";
+    if (ok_netif_egress(n, sizeof n, i, sizeof i) != 0) return 0;
+    return g_eg_pub;
 }
 
 /* 铆住 socket 的出口：先 SO_BINDTOIFINDEX（内核 5.7+，不要特权），

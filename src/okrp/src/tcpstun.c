@@ -142,7 +142,8 @@ int ok_tstun_discover(int lport, const char *servers_csv, int timeout_ms,
         int locked = ok_net_lock_fd(fd);
         char egn[32] = "", egip[32] = "";
         const char *bip = NULL;
-        if (!locked && ok_netif_egress(egn, sizeof egn, egip, sizeof egip) == 0 && egip[0]) bip = egip;
+        if (!locked && ok_netif_egress_public() &&
+            ok_netif_egress(egn, sizeof egn, egip, sizeof egip) == 0 && egip[0]) bip = egip;
         if ((lport > 0 || bip) && ts_bind(fd, lport, bip) != 0) { close(fd); continue; }
         struct sockaddr_in sa;
         memset(&sa, 0, sizeof sa);
