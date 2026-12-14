@@ -36,12 +36,14 @@ static void ts_reuse(int fd)
     setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
 }
 
-static int ts_bind(int fd, int lport)
+/* 绑本地端口；bip 非空时同时绑源地址（铆不上设备时的兜底），否则 INADDR_ANY */
+static int ts_bind(int fd, int lport, const char *bip)
 {
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof sa);
     sa.sin_family = AF_INET;
     sa.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bip && *bip) inet_pton(AF_INET, bip, &sa.sin_addr);
     sa.sin_port = htons((uint16_t)lport);
     return bind(fd, (struct sockaddr *)&sa, sizeof sa);
 }
@@ -136,7 +138,12 @@ int ok_tstun_discover(int lport, const char *servers_csv, int timeout_ms,
         int fd = socket(AF_INET, SOCK_STREAM, 0);
         if (fd < 0) continue;
         ts_reuse(fd);
-        if (lport > 0 && ts_bind(fd, lport) != 0) { close(fd); continue; }
+        /* 探测必须和打洞走同一张网卡，否则探测到的映射端口跟实际发包路径不一致 */
+        int locked = ok_net_lock_fd(fd);
+        char egn[32] = "", egip[32] = "";
+        const char *bip = NULL;
+        if (!locked && ok_netif_egress(egn, sizeof egn, egip, sizeof egip) == 0 && egip[0]) bip = egip;
+        if ((lport > 0 || bip) && ts_bind(fd, lport, bip) != 0) { close(fd); continue; }
         struct sockaddr_in sa;
         memset(&sa, 0, sizeof sa);
         sa.sin_family = AF_INET;

@@ -177,6 +177,117 @@ int ok_netif_is_public_host(void)
     return cached;
 }
 
+/* ---------------- 出口网卡：锁定 socket 走哪张卡 ------------- */
+
+#ifndef SO_BINDTODEVICE
+#define SO_BINDTODEVICE 25
+#endif
+#ifndef SO_BINDTOIFINDEX
+#define SO_BINDTOIFINDEX 62
+#endif
+
+/* 1 = 物理网卡（/sys/class/net/<名>/device 存在），2 = ppp，0 = 其它虚拟口（tun/tap/bridge/gnb/lo 等） */
+static int iface_kind(const char *name)
+{
+    if (strncmp(name, "ppp", 3) == 0) return 2;
+    {
+        char p[160];
+        snprintf(p, sizeof p, "/sys/class/net/%s/device", name);
+        if (access(p, F_OK) == 0) return 1;
+    }
+    return 0;
+}
+
+/* 可路由公网的 IPv4：排掉环回、私网、CGNAT 100.64/10、链路本地、全零、广播 */
+static int ipv4_is_public(const char *ip)
+{
+    uint32_t a = 0;
+    if (inet_pton(AF_INET, ip, &a) != 1) return 0;
+    a = ntohl(a);
+    if (a == 0 || a == 0xffffffffu) return 0;
+    if ((a >> 24) == 127) return 0;
+    if ((a >> 24) == 10) return 0;
+    if ((a >> 20) == 0xac1) return 0;             /* 172.16/12 */
+    if ((a >> 16) == 0xc0a8) return 0;            /* 192.168/16 */
+    if ((a >> 22) == 0x191) return 0;             /* 100.64/10 */
+    if ((a >> 16) == 0xa9fe) return 0;            /* 169.254/16 */
+    return 1;
+}
+
+static char g_eg_name[32], g_eg_ip[32];
+static int g_eg_ready;
+
+/* 选出口网卡：物理网卡优先，带公网地址的优先；ppp 只在地址确为公网时才参选。
+   结果缓存一次；OKRP_IFACE 可强制指定（给调试用，不需要就不填）。 */
+int ok_netif_egress(char *name, size_t ncap, char *ip, size_t icap)
+{
+    if (!g_eg_ready) {
+        g_eg_ready = 1;
+        g_eg_name[0] = g_eg_ip[0] = 0;
+        ok_if_t ifs[16];
+        int n = ok_netif_list(ifs, 16);
+        const char *forced = getenv("OKRP_IFACE");
+        if (forced && *forced) {
+            for (int i = 0; i < n; i++)
+                if (!strcmp(ifs[i].name, forced)) { snprintf(g_eg_ip, sizeof g_eg_ip, "%s", ifs[i].addr); break; }
+            snprintf(g_eg_name, sizeof g_eg_name, "%s", forced);
+            ok_log("info", "出口网卡按 OKRP_IFACE 固定为 %s%s%s", g_eg_name,
+                   g_eg_ip[0] ? " " : "", g_eg_ip);
+        } else {
+            int best = -1, score = 999, why_public = 0, why_kind = 0;
+            char def[32] = "";
+            ok_ident_default_iface(def, sizeof def);
+            for (int i = 0; i < n; i++) {
+                if (ifs[i].gnb) continue;                     /* GNB 隧道不当出口 */
+                int k = iface_kind(ifs[i].name);
+                if (!k) continue;                             /* 只认物理口和 ppp */
+                int pub = ipv4_is_public(ifs[i].addr);
+                int sc;
+                if (k == 1) sc = pub ? 0 : 2;                 /* 物理：公网先，其次私网 */
+                else { if (!pub) continue; sc = 1; }          /* ppp：非公网地址直接不参选 */
+                sc = sc * 2 + (def[0] && strcmp(def, ifs[i].name) ? 1 : 0);  /* 同档优先默认路由那张 */
+                if (sc < score) { best = i; score = sc; why_public = pub; why_kind = k; }
+            }
+            if (best >= 0) {
+                snprintf(g_eg_name, sizeof g_eg_name, "%s", ifs[best].name);
+                snprintf(g_eg_ip, sizeof g_eg_ip, "%s", ifs[best].addr);
+                ok_log("info", "出口网卡 %s %s（%s，%s）", g_eg_name, g_eg_ip,
+                       why_kind == 1 ? "物理口" : "ppp",
+                       why_public ? "带公网地址" : "私网地址");
+            } else {
+                char def[32] = "";
+                if (ok_ident_default_iface(def, sizeof def) == 0 && def[0]) {
+                    for (int i = 0; i < n; i++)
+                        if (!strcmp(ifs[i].name, def)) { snprintf(g_eg_ip, sizeof g_eg_ip, "%s", ifs[i].addr); break; }
+                    snprintf(g_eg_name, sizeof g_eg_name, "%s", def);
+                    ok_log("info", "没有物理口或公网 ppp，退到默认路由网卡 %s%s%s", g_eg_name,
+                           g_eg_ip[0] ? " " : "", g_eg_ip);
+                } else {
+                    ok_log("info", "没有可选出口网卡，socket 交给系统路由");
+                }
+            }
+        }
+    }
+    if (name && ncap) snprintf(name, ncap, "%s", g_eg_name);
+    if (ip && icap) snprintf(ip, icap, "%s", g_eg_ip);
+    return g_eg_name[0] ? 0 : -1;
+}
+
+/* 铆住 socket 的出口：先 SO_BINDTOIFINDEX（内核 5.7+，不要特权），
+   再 SO_BINDTODEVICE（需 CAP_NET_RAW）。都失败就返回 0，由调用方绑源地址兜底。 */
+int ok_net_lock_fd(int fd)
+{
+    char name[32] = "", ip[32] = "";
+    if (fd < 0) return 0;
+    if (ok_netif_egress(name, sizeof name, ip, sizeof ip) != 0) return 0;
+    {
+        unsigned int idx = if_nametoindex(name);
+        if (idx > 0 && setsockopt(fd, SOL_SOCKET, SO_BINDTOIFINDEX, &idx, sizeof idx) == 0) return 1;
+    }
+    if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, name, (socklen_t)(strlen(name) + 1)) == 0) return 2;
+    return 0;
+}
+
 /* ---------------- 内网地址列表（<key_dir>/lan.list） ---------------- */
 
 /* 一行一条 `网卡:地址`；自动生成的行带 `#auto` 标记，刷新时只重写这些，

@@ -83,18 +83,29 @@ static int udp_lock_peer(int fd, const struct sockaddr_in *from)
     return connect(fd, (const struct sockaddr *)from, sizeof *from);
 }
 
+/* 建一条按端口收发的 UDP socket。出口先铆到本机选出的网卡（物理口/公网 ppp），
+   铆不上就退到把 socket 绑在该卡的源地址上，避免多默认路由时打洞包走错出口。 */
 int ok_udp_bind(int port)
 {
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) return -1;
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    int locked = ok_net_lock_fd(fd);
+    char name[32] = "", ip[32] = "";
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof sa);
     sa.sin_family = AF_INET;
     sa.sin_port = htons((uint16_t)port);
     sa.sin_addr.s_addr = htonl(INADDR_ANY);
-    if (bind(fd, (struct sockaddr *)&sa, sizeof sa) != 0) { close(fd); return -1; }
+    if (!locked && ok_netif_egress(name, sizeof name, ip, sizeof ip) == 0 && ip[0])
+        inet_pton(AF_INET, ip, &sa.sin_addr);
+    if (bind(fd, (struct sockaddr *)&sa, sizeof sa) != 0) {
+        /* 缓存里的地址已经失效（拨号断开、地址变了）：放开重来，交给系统路由 */
+        memset(&sa.sin_addr, 0, sizeof sa.sin_addr);
+        sa.sin_addr.s_addr = htonl(INADDR_ANY);
+        if (bind(fd, (struct sockaddr *)&sa, sizeof sa) != 0) { close(fd); return -1; }
+    }
     return fd;
 }
 

@@ -6,7 +6,7 @@
 #include <stdio.h>
 #include <sys/types.h>
 
-#define OKRP_VERSION "0.9.39"
+#define OKRP_VERSION "0.9.40"
 #define OKRP_KEYDIR_ENV "OKRP_KEY_DIR"
 #define OKRP_DEFAULT_KEY "id_ed25519"
 #define OKRP_SOCK_ENV "OKRP_CTL_SOCK"
@@ -133,6 +133,12 @@ typedef struct {
 int ok_netif_list(ok_if_t *out, int max);
 int ok_netif_public_ip(char *out, size_t cap);
 int ok_netif_is_public_host(void);
+/* 出口网卡：物理网卡优先、有公网地址的优先，ppp 只在地址确为公网时参选；
+   结果缓存，可用环境变量 OKRP_IFACE 强制指定。返回 0 表示选到了。 */
+int ok_netif_egress(char *name, size_t ncap, char *ip, size_t icap);
+/* 把 socket 铆到出口网卡：先 SO_BINDTOIFINDEX，再 SO_BINDTODEVICE。
+   返回 1/2 表示用掉的第几种手段，0 表示没铆上（调用方应退到绑源地址）。 */
+int ok_net_lock_fd(int fd);
 /* <key_dir>/lan.list：内网地址列表，一行一条 网卡:地址，自动行带 #auto */
 void ok_lanlist_setdir(const char *dir);
 int ok_lanlist_sync(void);

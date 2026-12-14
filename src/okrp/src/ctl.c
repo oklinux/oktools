@@ -1487,6 +1487,16 @@ static int handle(int fd, const char *req)
         else ok_vhost_sni((const uint8_t *)head, strlen(head), host, sizeof host);
         return reply(fd, "{\"ok\":true,\"host\":\"%s\"}", host);
     }
+    if (!strcmp(cmd, "net.iface")) {
+        char name[32] = "", ip[32] = "";
+        int r = ok_netif_egress(name, sizeof name, ip, sizeof ip);
+        /* 实试一把锁，报告这份内核/这份权限实际能用哪一级手段（1 ifindex、2 设备名、0 未锁） */
+        int lock = 0;
+        int probe = socket(AF_INET, SOCK_DGRAM, 0);
+        if (probe >= 0) { lock = ok_net_lock_fd(probe); close(probe); }
+        return reply(fd, "{\"ok\":true,\"iface\":\"%s\",\"ip\":\"%s\",\"selected\":%s,\"lock\":%d}",
+                     name, ip, r == 0 ? "true" : "false", lock);
+    }
     if (!strcmp(cmd, "net.public")) {
         char ip[46] = "";
         ok_netif_public_ip(ip, sizeof ip);
