@@ -23,6 +23,7 @@
 static struct {
     int running, stop;
     int lsock, lport;
+    int lsock2, lport2;          /* 第二处监听：选定出口网卡的地址 */
     int tlsock, tlport;          /* [link] lport：接对端隧道连接的监听口 */
     int usock;                   /* 同 tlport 的 UDP 打洞口 */
     int active;                  /* 1 = 主动发起；0 = 只监听等对端连入 */
@@ -30,7 +31,7 @@ static struct {
     char bhost[64];
     int bport;
     int sid;
-    pthread_t th;
+    pthread_t th, th2;
     pthread_mutex_t lk;
     int conns;
     int64_t bytes;
@@ -438,11 +439,11 @@ static void *cli_watchdog(void *arg)
 
 static void *cli_accept(void *arg)
 {
-    (void)arg;
+    int lfd = (int)(long)arg;
     while (C.running) {
         struct sockaddr_in fa;
         unsigned fl = sizeof fa;
-        int cfd = accept(C.lsock, (struct sockaddr *)&fa, &fl);
+        int cfd = accept(lfd, (struct sockaddr *)&fa, &fl);
         if (cfd < 0) {
             if (!C.running) break;
             usleep(20000);
@@ -503,12 +504,36 @@ static void *cli_accept(void *arg)
     return NULL;
 }
 
+/* 建一个本地监听 fd：ip 为 NULL/空 就绑回环，否则绑该地址。失败返回 -1。 */
+static int cli_listen_on(const char *ip, int cport)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)cport);
+    if (ip && *ip) {
+        if (inet_pton(AF_INET, ip, &sa.sin_addr) != 1) { close(fd); return -1; }
+    } else {
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    }
+    if (bind(fd, (struct sockaddr *)&sa, sizeof sa) != 0 || listen(fd, 32) != 0) {
+        ok_log("warn", "客户端本地监听 %s:%d 失败 errno=%d", ip && *ip ? ip : "127.0.0.1", cport, errno);
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
 int ok_cli_start(const char *host, int sport, const char *link_name, int cport,
                  int tlport, const char *bhost, int bport, const char *expect_fp, int active)
 {
     if (C.running) return -1;
     memset(&C, 0, sizeof C);
-    C.lsock = C.tlsock = C.usock = -1;
+    C.lsock = C.lsock2 = C.tlsock = C.usock = -1;
     pthread_mutex_init(&C.lk, NULL);
     snprintf(C.link_name, sizeof C.link_name, "%s", link_name && *link_name ? link_name : "c");
     C.active = active;
@@ -581,31 +606,29 @@ int ok_cli_start(const char *host, int sport, const char *link_name, int cport,
         }
     }
 
-    /* 2) 本地用户入口 cport（只绑回环，接用户 TCP） */
+    /* 2) 本地用户入口 cport：默认两处监听——回环 + 本机选定出口网卡的地址。
+          回环给自己/同机用，网卡地址给 LAN、VPC 内其它机器用；都不绑 INADDR_ANY。 */
     if (cport > 0) {
-        C.lsock = socket(AF_INET, SOCK_STREAM, 0);
-        if (C.lsock < 0) return -3;
-        int one = 1;
-        setsockopt(C.lsock, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-        struct sockaddr_in sa;
-        memset(&sa, 0, sizeof sa);
-        sa.sin_family = AF_INET;
-        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        sa.sin_port = htons((uint16_t)cport);
-        if (bind(C.lsock, (struct sockaddr *)&sa, sizeof sa) != 0 || listen(C.lsock, 32) != 0) {
-            ok_log("warn", "客户端本地监听 %d 失败 errno=%d", cport, errno);
-            close(C.lsock);
-            C.lsock = -1;
-            return -4;
-        }
+        C.lsock = cli_listen_on(NULL, cport);
+        if (C.lsock < 0) return -4;
         C.lport = cport;
+        char en[32] = "", eip[32] = "";
+        if (ok_netif_egress(en, sizeof en, eip, sizeof eip) == 0 && eip[0] &&
+            strcmp(eip, "127.0.0.1") != 0) {
+            C.lsock2 = cli_listen_on(eip, cport);
+            if (C.lsock2 >= 0) C.lport2 = cport;
+        }
     }
 
     C.running = 1;
-    if (C.lsock >= 0 && pthread_create(&C.th, NULL, cli_accept, NULL) != 0) {
+    if (C.lsock >= 0 && pthread_create(&C.th, NULL, cli_accept, (void *)(long)C.lsock) != 0) {
         C.running = 0;
         close(C.lsock);
         return -5;
+    }
+    if (C.lsock2 >= 0 && pthread_create(&C.th2, NULL, cli_accept, (void *)(long)C.lsock2) != 0) {
+        close(C.lsock2);
+        C.lsock2 = -1;
     }
     if (C.tlsock >= 0) {
         pthread_t tt;
@@ -635,11 +658,13 @@ void ok_cli_stop(void)
     C.stop = 1;
     C.ann_run = 0;
     act_shutdown_all();
+    if (C.lsock2 >= 0) { shutdown(C.lsock2, SHUT_RDWR); close(C.lsock2); }
     if (C.lsock >= 0) { shutdown(C.lsock, SHUT_RDWR); close(C.lsock); }
     if (C.tlsock >= 0) { shutdown(C.tlsock, SHUT_RDWR); close(C.tlsock); C.tlsock = -1; }
     if (C.usock >= 0) { close(C.usock); C.usock = -1; }
     if (C.lsock >= 0) pthread_join(C.th, NULL);
-    C.lsock = -1;
+    if (C.lsock2 >= 0) pthread_join(C.th2, NULL);
+    C.lsock = C.lsock2 = -1;
     if (C.wdrun) { pthread_join(C.wd, NULL); C.wdrun = 0; }
     usleep(200000);
     ok_mux_disconnect();
