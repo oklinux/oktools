@@ -32,6 +32,7 @@ othertools/
 | okautorun | bash | 通用开机自启：执行 `/etc/okautorun` 中的命令 |
 | okgit | bash | 一键提交并推送，带凭据缓存 |
 | okwebview | python3 | SSH 下查看网页/登录：qt、pyqt、gtk、http 四后端自动选择 |
+| okwsh | python3 | 单文件本机 WebShell：系统账号登录、多标签终端、文件面板、虚拟显示器图形视图 |
 | okqn | bash | 基于 qshell 的七牛云存储同步与静态索引生成 |
 | qq-auto | bash | Wine 环境下 QQ 自动登录 |
 
@@ -216,6 +217,24 @@ scp 封装：
 okssh ul <名称> <本地路径>           # 上传
 okssh dl <名称> <远程路径> [本地路径] # 下载
 ```
+
+### okwsh
+
+浏览器里的本机终端（WebShell，界面对标 Xshell），不是远程 SSH 客户端：用本机系统账号密码（PAM）登录，直接进入本机 shell 和本机文件面板（权限按登录用户）。单文件、零第三方 Python 依赖（仅标准库），前端资源（xterm.js、noVNC）已内嵌在文件里，拷贝即用。
+
+```bash
+okwsh                             # 启动服务，默认 http://127.0.0.1:8088
+okwsh --listen 0.0.0.0:8088       # 对外监听（页面登录用本机系统用户名/密码）
+okwsh version
+okwsh service install             # 安装为 systemd 或 SysV（自动检测）开机服务并启动
+okwsh service install --type sysv        # 强制 /etc/init.d/okwsh + rc?.d 链接
+okwsh service install --type systemd     # 强制 /etc/systemd/system/okwsh.service
+okwsh service install --user             # systemd 用户级服务
+okwsh service install --root DIR         # 暂存到指定根目录（打包用，不执行 systemctl）
+okwsh service status | uninstall
+```
+
+配置文件 `~/.config/okwsh/config.json`（首次启动自动生成，0600）只存监听地址和 cookie 签名密钥。每个终端会话附带一个独立虚拟 X11 显示器（`Xvnc`，仅 unix socket、无 VNC 密码、由 okwsh 鉴权代理），分辨率由浏览器决定，终端内已注入 `DISPLAY`；顶部“图形/终端”按钮切换查看，画面经 noVNC（WebSocket 透传）推送，鼠标/触摸/键盘输入回传。系统没有 `Xvnc` 时自动降级为纯终端。root 运行时可登录并切换到任意系统用户。
 
 ### okvncs
 
