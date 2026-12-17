@@ -11,7 +11,7 @@ const THEME = {
   brightBlue: '#7cc0ff', brightMagenta: '#d99aec', brightCyan: '#7ad0db', brightWhite: '#ffffff',
 };
 
-const state = { user: '', fontSize: 14, tabs: new Map(), active: null, seq: 0 };
+const state = { user: '', fontSize: 14, tabs: new Map(), active: null, seq: 0, view: 'term' };
 
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -77,6 +77,7 @@ function enterApp() {
   $('app').classList.remove('hidden');
   $('st-user').textContent = state.user ? state.user + '@本机' : '';
   if (!state.tabs.size) connectLocal();
+  setView(state.view);
   updateStatus();
 }
 
@@ -207,6 +208,32 @@ function connectLocal() {
   term.focus();
 }
 
+function setView(view) {
+  if (view !== 'files') view = 'term';
+  state.view = view;
+  $('app').classList.toggle('view-files', view === 'files');
+  document.querySelectorAll('.view-tab').forEach((b) => {
+    b.classList.toggle('active', b.dataset.view === view);
+  });
+  $('workspace').classList.toggle('active', view === 'term');
+  $('files-view').classList.toggle('active', view === 'files');
+  if (view === 'files') {
+    const t = state.tabs.get(state.active);
+    if (t && t.sid) loadSftp(t.sftp ? t.sftp.path : '');
+    else renderSftp();
+  } else {
+    requestAnimationFrame(() => {
+      const t = state.tabs.get(state.active);
+      if (t) { try { t.fit.fit(); t.term.focus(); } catch (e) { /* ignore */ } }
+    });
+  }
+  updateModeButton();
+}
+
+document.querySelectorAll('.view-tab').forEach((b) => {
+  b.addEventListener('click', () => setView(b.dataset.view));
+});
+
 function showTab(tabId) {
   state.active = tabId;
   for (const [id, t] of state.tabs) {
@@ -219,7 +246,7 @@ function showTab(tabId) {
   updateStatus();
   updateModeButton();
   const tab = state.tabs.get(tabId);
-  if (tab) {
+  if (tab && state.view === 'term') {
     requestAnimationFrame(() => {
       try { tab.fit.fit(); } catch (e) { /* ignore */ }
       tab.term.focus();
@@ -418,11 +445,14 @@ function parentOf(p) {
 function renderSftp() {
   const t = state.tabs.get(state.active);
   const box = $('sftp');
-  if (!t || !t.sid || !t.sftp) { box.classList.add('hidden'); return; }
-  box.classList.remove('hidden');
+  const ul = $('sftp-list');
+  if (!t || !t.sid || !t.sftp) {
+    $('sftp-path').textContent = '';
+    ul.innerHTML = '<li class="empty-tip">' + (t ? '正在连接本机…' : '暂无终端会话，请先到“命令行”新建终端') + '</li>';
+    return;
+  }
   $('sftp-path').textContent = t.sftp.path || '/';
   $('sftp-path').title = t.sftp.home ? ('家目录 ' + t.sftp.home) : '';
-  const ul = $('sftp-list');
   ul.innerHTML = '';
   if (t.sftpError) {
     const d = document.createElement('div');
@@ -523,19 +553,11 @@ $('file-input').addEventListener('change', async (ev) => {
 // ---- 工具栏 / 字号 / 侧栏 ---------------------------------------------------
 
 $('btn-new').addEventListener('click', () => connectLocal());
-$('btn-side').addEventListener('click', () => {
-  $('sidebar').classList.toggle('collapsed');
-  setTimeout(() => {
-    const t = state.tabs.get(state.active);
-    if (t) { try { t.fit.fit(); } catch (e) { /* ignore */ } }
-  }, 30);
-});
-
 function setFont(delta) {
   state.fontSize = Math.min(28, Math.max(10, state.fontSize + delta));
   for (const t of state.tabs.values()) t.term.options.fontSize = state.fontSize;
   const a = state.tabs.get(state.active);
-  if (a) requestAnimationFrame(() => { try { a.fit.fit(); } catch (e) { /* ignore */ } });
+  if (a && state.view === 'term') requestAnimationFrame(() => { try { a.fit.fit(); } catch (e) { /* ignore */ } });
   updateStatus();
 }
 $('font-inc').addEventListener('click', () => setFont(1));
@@ -543,7 +565,7 @@ $('font-dec').addEventListener('click', () => setFont(-1));
 
 window.addEventListener('resize', () => {
   const t = state.tabs.get(state.active);
-  if (t) { try { t.fit.fit(); } catch (e) { /* ignore */ } }
+  if (t && state.view === 'term') { try { t.fit.fit(); } catch (e) { /* ignore */ } }
 });
 
 window.addEventListener('keydown', (ev) => {

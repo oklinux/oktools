@@ -24,14 +24,17 @@
 <div id="app" class="hidden">
   <header>
     <div class="brand">okwsh</div>
-    <button id="btn-side" title="折叠 / 展开侧栏">☰</button>
+    <div id="view-tabs">
+      <button class="view-tab active" data-view="term">命令行</button>
+      <button class="view-tab" data-view="files">文件管理</button>
+    </div>
     <div id="tabs"></div>
     <button id="btn-mode" title="切换 终端/图形" class="hidden">图形</button>
     <button id="btn-new" title="新建终端">＋</button>
   </header>
   <div id="main">
-    <aside id="sidebar">
-      <div id="sftp" class="hidden">
+    <section id="files-view" class="view-panel">
+      <div id="sftp">
         <div class="side-head">
           <span>本机文件</span>
           <span>
@@ -44,8 +47,8 @@
         <div id="sftp-path"></div>
         <ul id="sftp-list"></ul>
       </div>
-    </aside>
-    <section id="workspace">
+    </section>
+    <section id="workspace" class="view-panel active">
       <div id="welcome">
         <h2>okwsh</h2>
         <div>点右上角 ＋ 打开一个本机终端</div>

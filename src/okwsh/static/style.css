@@ -39,6 +39,13 @@ header {
   background: #1b1e24; border-bottom: 1px solid #2a2f38; flex: none;
 }
 .brand { font-weight: 700; font-size: 15px; letter-spacing: .5px; color: #6ea8fe; padding: 0 6px; }
+#view-tabs { display: flex; gap: 4px; flex: none; }
+.view-tab {
+  height: 26px; padding: 0 10px; border-radius: 6px; background: #232730; color: #aeb6c2;
+  border: 1px solid #2a2f38;
+}
+.view-tab.active { background: #2f6fed; border-color: #2f6fed; color: #fff; }
+#app.view-files #tabs, #app.view-files #btn-new, #app.view-files #btn-mode { display: none; }
 #tabs { display: flex; gap: 4px; flex: 1; overflow-x: auto; min-width: 0; }
 .tab {
   display: flex; align-items: center; gap: 6px; max-width: 190px; padding: 5px 8px 5px 10px;
@@ -52,11 +59,9 @@ header {
 #btn-new { font-size: 16px; padding: 1px 9px 3px; }
 
 #main { flex: 1; display: flex; min-height: 0; }
-aside {
-  width: 250px; flex: none; background: #1a1d23; border-right: 1px solid #2a2f38;
-  display: flex; flex-direction: column; min-height: 0;
-}
-aside.collapsed { display: none; }
+.view-panel { display: none; flex: 1; min-width: 0; min-height: 0; }
+.view-panel.active { display: flex; flex-direction: column; }
+#files-view { background: #1a1d23; }
 .side-head {
   display: flex; align-items: center; justify-content: space-between;
   padding: 8px 10px 4px; color: #8b95a5; font-size: 12px; letter-spacing: .5px;
@@ -77,10 +82,7 @@ aside.collapsed { display: none; }
 #host-list li .acts button:hover { background: #363d49; }
 .empty-tip { color: #6b7382; padding: 10px; font-size: 12px; }
 
-#sftp {
-  border-top: 1px solid #2a2f38; margin-top: 6px; display: flex; flex-direction: column;
-  flex: 1; min-height: 0;
-}
+#sftp { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 #sftp-path {
   padding: 2px 10px 6px; color: #8b95a5; font-family: Consolas, Menlo, monospace; font-size: 12px;
   word-break: break-all; flex: none;
@@ -103,7 +105,8 @@ aside.collapsed { display: none; }
 }
 #sftp-list li .facts button:hover, #sftp-list li .facts a:hover { color: #fff; }
 
-#workspace { flex: 1; position: relative; min-width: 0; background: #0f1115; }
+#workspace { position: relative; background: #0f1115; }
+#workspace.active { display: block; }
 #welcome {
   position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center;
   justify-content: center; color: #6b7382; gap: 8px; text-align: center;
@@ -142,8 +145,13 @@ aside.collapsed { display: none; }
 .dialog textarea { resize: vertical; font-family: Consolas, Menlo, monospace; font-size: 12px; }
 
 @media (max-width: 640px) {
-  aside { width: 160px; }
   .brand { display: none; }
+  header { gap: 4px; padding: 0 6px; }
+  .view-tab { padding: 0 8px; }
+  .tab { max-width: 120px; padding: 4px 6px; }
+}
+@media (hover: none) {
+  #sftp-list li .facts { display: flex; }
 }
 /* 图形视图（noVNC） */
 .gui-wrap { position: absolute; inset: 0; display: none; background: #000; overflow: hidden; }
