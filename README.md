@@ -9,11 +9,12 @@ othertools/
 ├── README.md
 ├── okgnb  okwebview  okpkg  okssh  okvpn  ...   成品脚本，可直接拷到 /bin 用
 └── src/
-    └── okrp/                                    多文件源码（C 工程 + 单文件安装包）
+    ├── okrp/                                    多文件源码（C 工程 + 单文件安装包）
+    └── okwsh/                                   okwsh 源码与 deb/rpm 打包脚本
 ```
 
 根目录下的都是单文件成品：okgnb、okwebview 这类把自己要用的源码/二进制内嵌在
-脚本里，拷贝即用。`src/` 只放需要整目录维护的多文件源码（目前是 okrp）。
+脚本里，拷贝即用。`src/` 只放需要整目录维护的多文件源码（okrp、okwsh 打包）。
 
 ## 工具一览
 
@@ -235,6 +236,13 @@ okwsh service status | uninstall
 ```
 
 配置文件 `~/.config/okwsh/config.json`（首次启动自动生成，0600）只存监听地址和 cookie 签名密钥。每个终端会话附带一个独立虚拟 X11 显示器（`Xvnc`，仅 unix socket、无 VNC 密码、由 okwsh 鉴权代理），分辨率由浏览器决定，终端内已注入 `DISPLAY`；顶部“图形/终端”按钮切换查看，画面经 noVNC（WebSocket 透传）推送，鼠标/触摸/键盘输入回传。系统没有 `Xvnc` 时自动降级为纯终端。root 运行时可登录并切换到任意系统用户。
+
+deb/rpm 打包（`src/okwsh/packaging/`）：按发行版常规布局安装到 `/usr/bin/okwsh`、`/etc/okwsh/config.json`、`/usr/lib/systemd/system/okwsh.service`、`/etc/init.d/okwsh`（RPM 下 `/etc/rc.d/init.d/okwsh`）、`/usr/share/man/man1/okwsh.1.gz`、`/usr/share/doc/okwsh/`，SysV 日志 `/var/log/okwsh/okwsh.log`。
+
+```bash
+src/okwsh/packaging/build-deb.sh     # 生成 dist/okwsh_<版本>_<架构>.deb
+src/okwsh/packaging/build-rpm.sh     # 生成 dist/okwsh-<版本>-1.<dist>.noarch.rpm
+```
 
 ### okvncs
 

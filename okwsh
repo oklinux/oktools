@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 BASE = Path(__file__).resolve().parent
 STATIC = BASE / "static"
 DEFAULT_CONFIG = os.environ.get("OKWSH_CONFIG") or os.path.expanduser("~/.config/okwsh/config.json")
@@ -97,6 +97,11 @@ def load_config(path):
             cfg.setdefault(k, v)
         if not cfg.get("secret"):
             cfg["secret"] = secrets.token_hex(32)
+            # 打包安装的 /etc 配置首次启动时把生成的密钥写回，保证重启后 cookie 仍有效
+            try:
+                save_config(path, cfg)
+            except OSError:
+                pass
         return cfg
     cfg = default_config()
     save_config(path, cfg)

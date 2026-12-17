@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>okwsh</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Crect width=%2732%27 height=%2732%27 rx=%276%27 fill=%27%231b1e24%27/%3E%3Ctext x=%2716%27 y=%2722%27 font-size=%2718%27 text-anchor=%27middle%27 fill=%27%236ea8fe%27%3E%3E%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/vendor/xterm.css">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+<div id="login" class="hidden">
+  <form id="login-form">
+    <h1>okwsh</h1>
+    <p>使用本机系统用户名和密码登录</p>
+    <input id="login-user" type="text" autocomplete="username" placeholder="用户名" autofocus>
+    <input id="login-pw" type="password" autocomplete="current-password" placeholder="密码">
+    <button type="submit">登录</button>
+    <div id="login-err" class="err"></div>
+  </form>
+</div>
+
+<div id="app" class="hidden">
+  <header>
+    <div class="brand">okwsh</div>
+    <button id="btn-side" title="折叠 / 展开侧栏">☰</button>
+    <div id="tabs"></div>
+    <button id="btn-mode" title="切换 终端/图形" class="hidden">图形</button>
+    <button id="btn-new" title="新建终端">＋</button>
+  </header>
+  <div id="main">
+    <aside id="sidebar">
+      <div id="sftp" class="hidden">
+        <div class="side-head">
+          <span>本机文件</span>
+          <span>
+            <button id="btn-sftp-up" title="上一级">↑</button>
+            <button id="btn-sftp-refresh" title="刷新">⟳</button>
+            <button id="btn-sftp-mkdir" title="新建目录">＋</button>
+            <button id="btn-sftp-upload" title="上传文件">⇪</button>
+          </span>
+        </div>
+        <div id="sftp-path"></div>
+        <ul id="sftp-list"></ul>
+      </div>
+    </aside>
+    <section id="workspace">
+      <div id="welcome">
+        <h2>okwsh</h2>
+        <div>点右上角 ＋ 打开一个本机终端</div>
+      </div>
+      <div id="terminals"></div>
+    </section>
+  </div>
+  <footer id="statusbar">
+    <span id="st-conn"><span class="dot"></span>未连接</span>
+    <span class="spacer"></span>
+    <span id="st-user"></span>
+    <span id="st-size"></span>
+    <button id="font-dec" title="缩小字号">A-</button>
+    <button id="font-inc" title="放大字号">A+</button>
+    <button id="btn-logout" title="退出登录">退出</button>
+  </footer>
+</div>
+
+<input type="file" id="file-input" multiple hidden>
+
+<script src="/static/vendor/novnc/rfb.bundle.js"></script>
+<script src="/static/vendor/xterm.js"></script>
+<script src="/static/vendor/addon-fit.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

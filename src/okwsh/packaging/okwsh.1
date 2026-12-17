@@ -1,0 +1,82 @@
+.TH OKWSH 1 "2026-12-17" "okwsh 0.5.1" "User Commands"
+.SH NAME
+okwsh \- 浏览器里的本机终端（WebShell）
+.SH SYNOPSIS
+.B okwsh
+.RB [ \-\-config
+.IR FILE ]
+.RB [ \-\-listen
+.IR ADDR ]
+.RI [ serve ]
+.br
+.B okwsh version
+.br
+.B okwsh service
+.RB [ install | uninstall | status ]
+.RB [ \-\-type " systemd|sysv|auto" ]
+.RB [ \-\-user ]
+.RB [ \-\-root
+.IR DIR ]
+.RB [ \-\-no\-start ]
+.SH DESCRIPTION
+.B okwsh
+是一个单文件的本机 WebShell，用本机系统账号密码（PAM，/etc/pam.d/login）登录，
+登录后直接进入本机 shell 和本机文件面板，权限按登录用户。
+不是远程 SSH 客户端。
+.PP
+每个终端会话附带一个独立的虚拟 X11 显示器（Xvnc，仅 unix socket、无 VNC 密码，
+由 okwsh 鉴权后通过 WebSocket 代理），分辨率由浏览器决定，终端内已注入 DISPLAY；
+页面顶部“图形/终端”按钮切换查看，画面经 noVNC 推送，鼠标、触摸、键盘输入回传。
+系统没有 Xvnc 时自动降级为纯终端。
+.PP
+单文件、零第三方 Python 依赖（仅标准库），前端资源已内嵌。
+以 root 运行时可以登录并切换到任意系统用户；普通用户运行只能登录自己。
+.SH COMMANDS
+.TP
+.B serve
+启动 Web 服务（默认）。
+.TP
+.B version
+显示版本号。
+.TP
+.BR service " " install
+安装为 systemd 或 SysV 开机服务并启动；打包安装的系统推荐直接使用发行版自带的
+/etc/systemd/system 或 /etc/init.d 服务（本命令用于单文件手工部署）。
+.TP
+.BR service " " status
+查看服务状态。
+.TP
+.BR service " " uninstall
+卸载通过
+.B service install
+安装的服务。
+.SH OPTIONS
+.TP
+.BI \-\-config " FILE"
+配置文件路径，默认 ~/.config/okwsh/config.json（或环境变量 OKWSH_CONFIG）。
+打包安装后系统服务使用 /etc/okwsh/config.json。
+JSON 格式，仅两项：listen（监听地址，默认 127.0.0.1:8088）、secret（cookie 签名密钥，
+首次启动自动生成并写回）。
+.TP
+.BI \-\-listen " ADDR"
+覆盖配置中的监听地址，如 0.0.0.0:8088。
+.SH FILES
+.TP
+.I /etc/okwsh/config.json
+打包安装后的系统配置文件（0600 root:root）。
+.TP
+.I /var/log/okwsh/okwsh.log
+SysV 启动方式下的日志文件（systemd 下输出到 journald）。
+.TP
+.I /run/okwsh.pid
+SysV 启动方式下的 PID 文件。
+.SH EXAMPLES
+.TP
+.B okwsh \-\-listen 0.0.0.0:8088
+对外监听，页面用本机系统用户名和密码登录。
+.TP
+.BR okwsh " service install \-\-type systemd"
+手工安装 systemd 服务（/etc/systemd/system/okwsh.service）。
+.SH SEE ALSO
+.BR systemctl (1),
+.BR journalctl (1)
