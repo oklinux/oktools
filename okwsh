@@ -50,7 +50,7 @@ except ImportError:  # Python 3.6 没有 ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-VERSION = "0.5.2"
+VERSION = "0.5.3"
 BASE = Path(__file__).resolve().parent
 STATIC = BASE / "static"
 DEFAULT_CONFIG = os.environ.get("OKWSH_CONFIG") or os.path.expanduser("~/.config/okwsh/config.json")
@@ -147,7 +147,7 @@ class _PamMessage(ctypes.Structure):
 
 
 class _PamResponse(ctypes.Structure):
-    _fields_ = [("resp", ctypes.c_char_p), ("resp_retcode", ctypes.c_int)]
+    _fields_ = [("resp", ctypes.c_void_p), ("resp_retcode", ctypes.c_int)]
 
 
 _CONV_FUNC = ctypes.CFUNCTYPE(
@@ -187,11 +187,12 @@ def _pam_auth(username, password):
 
     def conversation(num_msg, msg_arr, resp_arr, appdata):
         try:
-            rsize = ctypes.sizeof(ctypes.POINTER(_PamResponse))
-            arr_addr = libc.calloc(num_msg, rsize)
+            # resp_arr 指向连续的 pam_response 数组（不是指针数组），
+            # 由 PAM 在会话结束时释放其中 strdup 出来的字符串。
+            arr_addr = libc.calloc(num_msg, ctypes.sizeof(_PamResponse))
             if not arr_addr:
                 return 19  # PAM_CONV_ERR
-            arr = ctypes.cast(arr_addr, ctypes.POINTER(ctypes.POINTER(_PamResponse)))
+            arr = ctypes.cast(arr_addr, ctypes.POINTER(_PamResponse))
             for i in range(num_msg):
                 m = msg_arr[i]
                 if not m:
@@ -199,13 +200,8 @@ def _pam_auth(username, password):
                 style = m.contents.msg_style
                 if style in (PAM_PROMPT_ECHO_OFF, PAM_PROMPT_ECHO_ON):
                     text = user_bytes if style == PAM_PROMPT_ECHO_ON else pw_bytes
-                    r_addr = libc.malloc(ctypes.sizeof(_PamResponse))
-                    if not r_addr:
-                        continue
-                    ctypes.memset(r_addr, 0, ctypes.sizeof(_PamResponse))
-                    r = ctypes.cast(r_addr, ctypes.POINTER(_PamResponse))
-                    r.contents.resp = ctypes.cast(libc.strdup(text), ctypes.c_char_p)
-                    arr[i] = r
+                    arr[i].resp = libc.strdup(text)
+                    arr[i].resp_retcode = 0
             resp_arr[0] = arr
             return 0  # PAM_SUCCESS
         except Exception:
