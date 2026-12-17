@@ -19,6 +19,7 @@ install -Dm644 README.md                                 "$ROOT/usr/share/doc/ok
 install -Dm644 src/okwebip/packaging/copyright            "$ROOT/usr/share/doc/okwebip/copyright"
 install -Dm755 src/okwebip/packaging/okwebip.init "$ROOT/etc/init.d/okwebip"
 install -Dm644 src/okwebip/packaging/okwebip.service "$ROOT/usr/lib/systemd/system/okwebip.service"
+install -Dm644 src/okwebip/packaging/okwebip.config "$ROOT/etc/okwebip.conf"
 mkdir -p "$ROOT/DEBIAN"
 
 cat > "$ROOT/DEBIAN/control" <<CONTROL
@@ -89,6 +90,7 @@ exit 0
 POSTRM
 
 chmod 755 "$ROOT/DEBIAN/postinst" "$ROOT/DEBIAN/prerm" "$ROOT/DEBIAN/postrm"
+echo "/etc/okwebip.conf" > "$ROOT/DEBIAN/conffiles"
 mkdir -p deb
 OUT="deb/okwebip_${VER}_${ARCH}.deb"
 dpkg-deb --root-owner-group -Zxz --build "$ROOT" "$OUT" >/dev/null

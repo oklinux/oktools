@@ -21,8 +21,8 @@ Requires:       python3
 
 %install
 rm -rf %{buildroot}
-install -Dm755 okwebview %{buildroot}%{{_bindir}}/okwebview
-install -Dm644 src/okwebview/packaging/okwebview.1 %{buildroot}%{{_mandir}}/man1/okwebview.1
+install -Dm755 okwebview %{buildroot}%{_bindir}/okwebview
+install -Dm644 src/okwebview/packaging/okwebview.1 %{buildroot}%{_mandir}/man1/okwebview.1
 gzip -9n %{buildroot}%{_mandir}/man1/okwebview.1
 
 

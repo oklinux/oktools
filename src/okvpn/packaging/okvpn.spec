@@ -23,8 +23,8 @@ PPTP 拨号工具，支持客户端与服务器两种角色，配置写入 /etc/
 
 %install
 rm -rf %{buildroot}
-install -Dm755 okvpn %{buildroot}%{{_bindir}}/okvpn
-install -Dm644 src/okvpn/packaging/okvpn.1 %{buildroot}%{{_mandir}}/man1/okvpn.1
+install -Dm755 okvpn %{buildroot}%{_bindir}/okvpn
+install -Dm644 src/okvpn/packaging/okvpn.1 %{buildroot}%{_mandir}/man1/okvpn.1
 gzip -9n %{buildroot}%{_mandir}/man1/okvpn.1
 
 

@@ -24,8 +24,8 @@ Requires(postun): systemd
 
 %install
 rm -rf %{buildroot}
-install -Dm755 okautorun %{buildroot}%{{_bindir}}/okautorun
-install -Dm644 src/okautorun/packaging/okautorun.1 %{buildroot}%{{_mandir}}/man1/okautorun.1
+install -Dm755 okautorun %{buildroot}%{_bindir}/okautorun
+install -Dm644 src/okautorun/packaging/okautorun.1 %{buildroot}%{_mandir}/man1/okautorun.1
 gzip -9n %{buildroot}%{_mandir}/man1/okautorun.1
 install -Dm644 src/okautorun/packaging/okautorun.config %{buildroot}%{_sysconfdir}/okautorun
 install -Dm644 src/okautorun/packaging/okautorun.service %{buildroot}%{_unitdir}/okautorun.service

@@ -24,11 +24,12 @@ Requires(postun): systemd
 
 %install
 rm -rf %{buildroot}
-install -Dm755 okwebip.py %{buildroot}%{{_bindir}}/okwebip
-install -Dm644 src/okwebip/packaging/okwebip.1 %{buildroot}%{{_mandir}}/man1/okwebip.1
+install -Dm755 okwebip.py %{buildroot}%{_bindir}/okwebip
+install -Dm644 src/okwebip/packaging/okwebip.1 %{buildroot}%{_mandir}/man1/okwebip.1
 gzip -9n %{buildroot}%{_mandir}/man1/okwebip.1
 install -Dm644 src/okwebip/packaging/okwebip.service %{buildroot}%{_unitdir}/okwebip.service
 install -Dm755 src/okwebip/packaging/okwebip.init %{buildroot}%{_initddir}/okwebip
+install -Dm644 src/okwebip/packaging/okwebip.config %{buildroot}%{_sysconfdir}/okwebip.conf
 
 
 %pre

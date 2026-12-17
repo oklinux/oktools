@@ -21,8 +21,8 @@ Requires:       bash
 
 %install
 rm -rf %{buildroot}
-install -Dm755 okvncs %{buildroot}%{{_bindir}}/okvncs
-install -Dm644 src/okvncs/packaging/okvncs.1 %{buildroot}%{{_mandir}}/man1/okvncs.1
+install -Dm755 okvncs %{buildroot}%{_bindir}/okvncs
+install -Dm644 src/okvncs/packaging/okvncs.1 %{buildroot}%{_mandir}/man1/okvncs.1
 gzip -9n %{buildroot}%{_mandir}/man1/okvncs.1
 
 

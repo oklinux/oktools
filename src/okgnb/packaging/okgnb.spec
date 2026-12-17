@@ -22,8 +22,8 @@ GNB 1.5.0.c 组网工具，源码内嵌在脚本里，可现场编译，双守�
 
 %install
 rm -rf %{buildroot}
-install -Dm755 okgnb %{buildroot}%{{_bindir}}/okgnb
-install -Dm644 src/okgnb/packaging/okgnb.1 %{buildroot}%{{_mandir}}/man1/okgnb.1
+install -Dm755 okgnb %{buildroot}%{_bindir}/okgnb
+install -Dm644 src/okgnb/packaging/okgnb.1 %{buildroot}%{_mandir}/man1/okgnb.1
 gzip -9n %{buildroot}%{_mandir}/man1/okgnb.1
 
 

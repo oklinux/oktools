@@ -13,6 +13,11 @@ USER=okwebip
 PIDFILE=/run/$NAME.pid
 LOGFILE=/var/log/$NAME.log
 
+[ -r /etc/okwebip.conf ] && . /etc/okwebip.conf
+IPR_ADMIN_PATH=${IPR_ADMIN_PATH:-address}
+IPR_PORT=${IPR_PORT:-3099}
+export IPR_ADMIN_PATH IPR_PORT
+
 is_running() {
     [ -f "$PIDFILE" ] || return 1
     pid=$(cat "$PIDFILE" 2>/dev/null)
@@ -22,7 +27,7 @@ is_running() {
 do_start() {
     if is_running; then echo "$NAME already running"; return 0; fi
     mkdir -p "$(dirname "$LOGFILE")" 2>/dev/null
-    setsid su -s /bin/sh -c "exec /usr/bin/python3 /usr/bin/$NAME" "$USER" </dev/null >>"$LOGFILE" 2>&1 &
+    setsid su -s /bin/sh -c "exec env IPR_ADMIN_PATH='$IPR_ADMIN_PATH' IPR_PORT='$IPR_PORT' /usr/bin/python3 /usr/bin/$NAME" "$USER" </dev/null >>"$LOGFILE" 2>&1 &
     echo $! > "$PIDFILE"
     sleep 1
     is_running && { echo "$NAME started"; return 0; }

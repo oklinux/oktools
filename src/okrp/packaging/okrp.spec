@@ -21,8 +21,8 @@ okrp 单文件自解压安装包：包内只有 C 源码，目标机现场 make�
 
 %install
 rm -rf %{buildroot}
-install -Dm755 okrp %{buildroot}%{{_bindir}}/okrp
-install -Dm644 src/okrp/packaging/okrp.1 %{buildroot}%{{_mandir}}/man1/okrp.1
+install -Dm755 okrp %{buildroot}%{_bindir}/okrp
+install -Dm644 src/okrp/packaging/okrp.1 %{buildroot}%{_mandir}/man1/okrp.1
 gzip -9n %{buildroot}%{_mandir}/man1/okrp.1
 
 

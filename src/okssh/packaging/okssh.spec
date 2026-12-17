@@ -21,8 +21,8 @@ Requires:       openssh-client
 
 %install
 rm -rf %{buildroot}
-install -Dm755 okssh %{buildroot}%{{_bindir}}/okssh
-install -Dm644 src/okssh/packaging/okssh.1 %{buildroot}%{{_mandir}}/man1/okssh.1
+install -Dm755 okssh %{buildroot}%{_bindir}/okssh
+install -Dm644 src/okssh/packaging/okssh.1 %{buildroot}%{_mandir}/man1/okssh.1
 gzip -9n %{buildroot}%{_mandir}/man1/okssh.1
 
 

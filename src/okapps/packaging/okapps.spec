@@ -23,8 +23,8 @@ apt 本地镜像、私有仓库构建和 deb 包改造综合工具。
 
 %install
 rm -rf %{buildroot}
-install -Dm755 okapps %{buildroot}%{{_bindir}}/okapps
-install -Dm644 src/okapps/packaging/okapps.1 %{buildroot}%{{_mandir}}/man1/okapps.1
+install -Dm755 okapps %{buildroot}%{_bindir}/okapps
+install -Dm644 src/okapps/packaging/okapps.1 %{buildroot}%{_mandir}/man1/okapps.1
 gzip -9n %{buildroot}%{_mandir}/man1/okapps.1
 
 

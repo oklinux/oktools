@@ -7,8 +7,7 @@ Type=simple
 User=okwebip
 Group=okwebip
 StateDirectory=okwebip
-Environment=IPR_ADMIN_PATH=address
-Environment=IPR_PORT=3099
+EnvironmentFile=-/etc/okwebip.conf
 ExecStart=/usr/bin/python3 /usr/bin/okwebip
 Restart=on-failure
 RestartSec=3

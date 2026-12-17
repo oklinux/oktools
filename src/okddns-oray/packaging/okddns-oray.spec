@@ -26,8 +26,8 @@ Requires(postun): systemd
 
 %install
 rm -rf %{buildroot}
-install -Dm755 okddns-oray %{buildroot}%{{_bindir}}/okddns-oray
-install -Dm644 src/okddns-oray/packaging/okddns-oray.1 %{buildroot}%{{_mandir}}/man1/okddns-oray.1
+install -Dm755 okddns-oray %{buildroot}%{_bindir}/okddns-oray
+install -Dm644 src/okddns-oray/packaging/okddns-oray.1 %{buildroot}%{_mandir}/man1/okddns-oray.1
 gzip -9n %{buildroot}%{_mandir}/man1/okddns-oray.1
 mkdir -p %{buildroot}%{_datadir}/doc/okddns-oray
 install -Dm644 src/okddns-oray/packaging/okddns-oray.conf.example %{buildroot}%{_datadir}/doc/okddns-oray/okddns-oray.conf.example

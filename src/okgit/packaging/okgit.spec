@@ -22,8 +22,8 @@ Requires:       git
 
 %install
 rm -rf %{buildroot}
-install -Dm755 okgit %{buildroot}%{{_bindir}}/okgit
-install -Dm644 src/okgit/packaging/okgit.1 %{buildroot}%{{_mandir}}/man1/okgit.1
+install -Dm755 okgit %{buildroot}%{_bindir}/okgit
+install -Dm644 src/okgit/packaging/okgit.1 %{buildroot}%{_mandir}/man1/okgit.1
 gzip -9n %{buildroot}%{_mandir}/man1/okgit.1
 
 
