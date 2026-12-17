@@ -40,7 +40,7 @@ systemctl enable okautorun >/dev/null
 systemctl start okautorun
 }
 
- [ $(id -u) != "0" ] && sudo bash" $0" "$@" &&  exit
+ [ $(id -u) != "0" ] && sudo bash "$0" "$@" &&  exit
  [ $(id -u) != "0" ] && exit
 case "$1" in
 start|restart)startsrv &;;

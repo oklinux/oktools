@@ -36,9 +36,6 @@ CONTROL
 
 cat > "$ROOT/DEBIAN/postinst" <<'POSTINST'
 #!/bin/sh
-set -e
-if [ "$1" = "configure" ]; then
-fi
 exit 0
 POSTINST
 
@@ -51,8 +48,6 @@ PRERM
 cat > "$ROOT/DEBIAN/postrm" <<'POSTRM'
 #!/bin/sh
 set -e
-if [ "$1" = "purge" ]; then
-fi
 if [ -d /run/systemd/system ]; then systemctl daemon-reload || true; fi
 
 exit 0

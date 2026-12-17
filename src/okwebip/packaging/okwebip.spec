@@ -32,8 +32,9 @@ install -Dm755 src/okwebip/packaging/okwebip.init %{buildroot}%{_initddir}/okweb
 
 
 %pre
+if ! getent group okwebip >/dev/null 2>&1; then groupadd -r okwebip || true; fi
 if ! id okwebip >/dev/null 2>&1; then
-  useradd -r -M -d /var/lib/okwebip -s /sbin/nologin okwebip || true
+  useradd -r -M -g okwebip -d /var/lib/okwebip -s /sbin/nologin okwebip || true
 fi
 
 %post
@@ -52,8 +53,9 @@ fi
 
 %postun
 %systemd_postun_with_restart okwebip.service
-if [ "$1" = "0" ] && id okwebip >/dev/null 2>&1; then
-  userdel okwebip >/dev/null 2>&1 || true
+if [ "$1" = "0" ]; then
+  if id okwebip >/dev/null 2>&1; then userdel okwebip >/dev/null 2>&1 || true; fi
+  if getent group okwebip >/dev/null 2>&1; then groupdel okwebip >/dev/null 2>&1 || true; fi
 fi
 
 %files

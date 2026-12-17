@@ -53,7 +53,7 @@ SERVICE_USER = "okwebip"
 
 # 统一安装位置
 INSTALL_DIR = "/usr/bin"
-INSTALL_PATH = os.path.join(INSTALL_DIR, "okwebip.py")
+INSTALL_PATH = os.path.join(INSTALL_DIR, "okwebip")
 
 # ---------------- 客户机上报脚本模板 ----------------
 

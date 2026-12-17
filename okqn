@@ -12,7 +12,7 @@ export PATH=/bin:/sbin:$PATH
 
  
 export PATH
- [ $(id -u) != "0" ] && sudo bash" $0" "$@" &&  exit
+ [ $(id -u) != "0" ] && sudo bash "$0" "$@" &&  exit
  [ $(id -u) != "0" ] && exit
 
 dir=

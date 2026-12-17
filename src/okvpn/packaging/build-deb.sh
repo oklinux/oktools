@@ -28,7 +28,8 @@ Maintainer: oklinux <oklinux@users.noreply.github.com>
 Installed-Size: $(du -sk "$ROOT" | cut -f1)
 Section: admin
 Priority: optional
-Depends: bash, ppp, iptables, sed
+Depends: bash, iptables, sed
+Recommends: ppp, pptp-linux
 Homepage: https://github.com/oklinux/oktools
 Description: PPTP VPN 客户端拨号与服务器配置
  PPTP 拨号工具，支持客户端与服务器两种角色，配置写入 /etc/vpn-userscfg。
@@ -36,9 +37,6 @@ CONTROL
 
 cat > "$ROOT/DEBIAN/postinst" <<'POSTINST'
 #!/bin/sh
-set -e
-if [ "$1" = "configure" ]; then
-fi
 exit 0
 POSTINST
 
@@ -51,8 +49,6 @@ PRERM
 cat > "$ROOT/DEBIAN/postrm" <<'POSTRM'
 #!/bin/sh
 set -e
-if [ "$1" = "purge" ]; then
-fi
 if [ -d /run/systemd/system ]; then systemctl daemon-reload || true; fi
 
 exit 0

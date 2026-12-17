@@ -8,9 +8,9 @@ URL:            https://github.com/oklinux/oktools
 Source0:        %{name}-%{version}.tar.gz
 BuildArch:      noarch
 Requires:       bash
-Requires:       ppp
 Requires:       iptables
 Requires:       sed
+# 推荐依赖：ppp, pptp-linux
 
 %description
 PPTP 拨号工具，支持客户端与服务器两种角色，配置写入 /etc/vpn-userscfg。
