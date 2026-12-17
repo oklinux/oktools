@@ -9,9 +9,9 @@ command -v rpmbuild >/dev/null || { echo "没装 rpmbuild（dnf install rpm-buil
 
 TOP=$(mktemp -d)
 trap 'rm -rf "$TOP"' EXIT
-mkdir -p "$TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} "$TOP/STAGE/okwebview-$VER"
+mkdir -p "$TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} "$TOP/STAGE/okwebview-$VER/src/okwebview"
 cp -a okwebview README.md "$TOP/STAGE/okwebview-$VER/"
-cp -a src/okwebview/packaging "$TOP/STAGE/okwebview-$VER/"
+cp -a src/okwebview/packaging "$TOP/STAGE/okwebview-$VER/src/okwebview/"
 tar czf "$TOP/SOURCES/okwebview-$VER.tar.gz" -C "$TOP/STAGE" "okwebview-$VER"
 sed "s/^Version:.*/Version:        $VER/" src/okwebview/packaging/okwebview.spec > "$TOP/SPECS/okwebview.spec"
 mkdir -p rpm

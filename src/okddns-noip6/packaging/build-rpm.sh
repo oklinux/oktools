@@ -9,9 +9,9 @@ command -v rpmbuild >/dev/null || { echo "没装 rpmbuild（dnf install rpm-buil
 
 TOP=$(mktemp -d)
 trap 'rm -rf "$TOP"' EXIT
-mkdir -p "$TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} "$TOP/STAGE/okddns-noip6-$VER"
+mkdir -p "$TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} "$TOP/STAGE/okddns-noip6-$VER/src/okddns-noip6"
 cp -a okddns-noip6 README.md "$TOP/STAGE/okddns-noip6-$VER/"
-cp -a src/okddns-noip6/packaging "$TOP/STAGE/okddns-noip6-$VER/"
+cp -a src/okddns-noip6/packaging "$TOP/STAGE/okddns-noip6-$VER/src/okddns-noip6/"
 tar czf "$TOP/SOURCES/okddns-noip6-$VER.tar.gz" -C "$TOP/STAGE" "okddns-noip6-$VER"
 sed "s/^Version:.*/Version:        $VER/" src/okddns-noip6/packaging/okddns-noip6.spec > "$TOP/SPECS/okddns-noip6.spec"
 mkdir -p rpm

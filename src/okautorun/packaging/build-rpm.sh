@@ -9,9 +9,9 @@ command -v rpmbuild >/dev/null || { echo "没装 rpmbuild（dnf install rpm-buil
 
 TOP=$(mktemp -d)
 trap 'rm -rf "$TOP"' EXIT
-mkdir -p "$TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} "$TOP/STAGE/okautorun-$VER"
+mkdir -p "$TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} "$TOP/STAGE/okautorun-$VER/src/okautorun"
 cp -a okautorun README.md "$TOP/STAGE/okautorun-$VER/"
-cp -a src/okautorun/packaging "$TOP/STAGE/okautorun-$VER/"
+cp -a src/okautorun/packaging "$TOP/STAGE/okautorun-$VER/src/okautorun/"
 tar czf "$TOP/SOURCES/okautorun-$VER.tar.gz" -C "$TOP/STAGE" "okautorun-$VER"
 sed "s/^Version:.*/Version:        $VER/" src/okautorun/packaging/okautorun.spec > "$TOP/SPECS/okautorun.spec"
 mkdir -p rpm

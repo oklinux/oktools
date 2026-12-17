@@ -9,9 +9,9 @@ command -v rpmbuild >/dev/null || { echo "没装 rpmbuild（dnf install rpm-buil
 
 TOP=$(mktemp -d)
 trap 'rm -rf "$TOP"' EXIT
-mkdir -p "$TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} "$TOP/STAGE/okgit-$VER"
+mkdir -p "$TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} "$TOP/STAGE/okgit-$VER/src/okgit"
 cp -a okgit README.md "$TOP/STAGE/okgit-$VER/"
-cp -a src/okgit/packaging "$TOP/STAGE/okgit-$VER/"
+cp -a src/okgit/packaging "$TOP/STAGE/okgit-$VER/src/okgit/"
 tar czf "$TOP/SOURCES/okgit-$VER.tar.gz" -C "$TOP/STAGE" "okgit-$VER"
 sed "s/^Version:.*/Version:        $VER/" src/okgit/packaging/okgit.spec > "$TOP/SPECS/okgit.spec"
 mkdir -p rpm

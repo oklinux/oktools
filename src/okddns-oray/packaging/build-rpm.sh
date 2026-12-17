@@ -9,9 +9,9 @@ command -v rpmbuild >/dev/null || { echo "没装 rpmbuild（dnf install rpm-buil
 
 TOP=$(mktemp -d)
 trap 'rm -rf "$TOP"' EXIT
-mkdir -p "$TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} "$TOP/STAGE/okddns-oray-$VER"
+mkdir -p "$TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} "$TOP/STAGE/okddns-oray-$VER/src/okddns-oray"
 cp -a okddns-oray README.md "$TOP/STAGE/okddns-oray-$VER/"
-cp -a src/okddns-oray/packaging "$TOP/STAGE/okddns-oray-$VER/"
+cp -a src/okddns-oray/packaging "$TOP/STAGE/okddns-oray-$VER/src/okddns-oray/"
 tar czf "$TOP/SOURCES/okddns-oray-$VER.tar.gz" -C "$TOP/STAGE" "okddns-oray-$VER"
 sed "s/^Version:.*/Version:        $VER/" src/okddns-oray/packaging/okddns-oray.spec > "$TOP/SPECS/okddns-oray.spec"
 mkdir -p rpm

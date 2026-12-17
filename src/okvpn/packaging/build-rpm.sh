@@ -9,9 +9,9 @@ command -v rpmbuild >/dev/null || { echo "没装 rpmbuild（dnf install rpm-buil
 
 TOP=$(mktemp -d)
 trap 'rm -rf "$TOP"' EXIT
-mkdir -p "$TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} "$TOP/STAGE/okvpn-$VER"
+mkdir -p "$TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} "$TOP/STAGE/okvpn-$VER/src/okvpn"
 cp -a okvpn README.md "$TOP/STAGE/okvpn-$VER/"
-cp -a src/okvpn/packaging "$TOP/STAGE/okvpn-$VER/"
+cp -a src/okvpn/packaging "$TOP/STAGE/okvpn-$VER/src/okvpn/"
 tar czf "$TOP/SOURCES/okvpn-$VER.tar.gz" -C "$TOP/STAGE" "okvpn-$VER"
 sed "s/^Version:.*/Version:        $VER/" src/okvpn/packaging/okvpn.spec > "$TOP/SPECS/okvpn.spec"
 mkdir -p rpm

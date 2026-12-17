@@ -9,9 +9,9 @@ command -v rpmbuild >/dev/null || { echo "没装 rpmbuild（dnf install rpm-buil
 
 TOP=$(mktemp -d)
 trap 'rm -rf "$TOP"' EXIT
-mkdir -p "$TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} "$TOP/STAGE/okssh-$VER"
+mkdir -p "$TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} "$TOP/STAGE/okssh-$VER/src/okssh"
 cp -a okssh README.md "$TOP/STAGE/okssh-$VER/"
-cp -a src/okssh/packaging "$TOP/STAGE/okssh-$VER/"
+cp -a src/okssh/packaging "$TOP/STAGE/okssh-$VER/src/okssh/"
 tar czf "$TOP/SOURCES/okssh-$VER.tar.gz" -C "$TOP/STAGE" "okssh-$VER"
 sed "s/^Version:.*/Version:        $VER/" src/okssh/packaging/okssh.spec > "$TOP/SPECS/okssh.spec"
 mkdir -p rpm

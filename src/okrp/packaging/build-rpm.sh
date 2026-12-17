@@ -9,9 +9,9 @@ command -v rpmbuild >/dev/null || { echo "没装 rpmbuild（dnf install rpm-buil
 
 TOP=$(mktemp -d)
 trap 'rm -rf "$TOP"' EXIT
-mkdir -p "$TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} "$TOP/STAGE/okrp-$VER"
+mkdir -p "$TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} "$TOP/STAGE/okrp-$VER/src/okrp"
 cp -a okrp README.md "$TOP/STAGE/okrp-$VER/"
-cp -a src/okrp/packaging "$TOP/STAGE/okrp-$VER/"
+cp -a src/okrp/packaging "$TOP/STAGE/okrp-$VER/src/okrp/"
 tar czf "$TOP/SOURCES/okrp-$VER.tar.gz" -C "$TOP/STAGE" "okrp-$VER"
 sed "s/^Version:.*/Version:        $VER/" src/okrp/packaging/okrp.spec > "$TOP/SPECS/okrp.spec"
 mkdir -p rpm

@@ -9,9 +9,9 @@ command -v rpmbuild >/dev/null || { echo "没装 rpmbuild（dnf install rpm-buil
 
 TOP=$(mktemp -d)
 trap 'rm -rf "$TOP"' EXIT
-mkdir -p "$TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} "$TOP/STAGE/okvncs-$VER"
+mkdir -p "$TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} "$TOP/STAGE/okvncs-$VER/src/okvncs"
 cp -a okvncs README.md "$TOP/STAGE/okvncs-$VER/"
-cp -a src/okvncs/packaging "$TOP/STAGE/okvncs-$VER/"
+cp -a src/okvncs/packaging "$TOP/STAGE/okvncs-$VER/src/okvncs/"
 tar czf "$TOP/SOURCES/okvncs-$VER.tar.gz" -C "$TOP/STAGE" "okvncs-$VER"
 sed "s/^Version:.*/Version:        $VER/" src/okvncs/packaging/okvncs.spec > "$TOP/SPECS/okvncs.spec"
 mkdir -p rpm

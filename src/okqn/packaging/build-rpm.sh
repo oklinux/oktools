@@ -9,9 +9,9 @@ command -v rpmbuild >/dev/null || { echo "没装 rpmbuild（dnf install rpm-buil
 
 TOP=$(mktemp -d)
 trap 'rm -rf "$TOP"' EXIT
-mkdir -p "$TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} "$TOP/STAGE/okqn-$VER"
+mkdir -p "$TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} "$TOP/STAGE/okqn-$VER/src/okqn"
 cp -a okqn README.md "$TOP/STAGE/okqn-$VER/"
-cp -a src/okqn/packaging "$TOP/STAGE/okqn-$VER/"
+cp -a src/okqn/packaging "$TOP/STAGE/okqn-$VER/src/okqn/"
 tar czf "$TOP/SOURCES/okqn-$VER.tar.gz" -C "$TOP/STAGE" "okqn-$VER"
 sed "s/^Version:.*/Version:        $VER/" src/okqn/packaging/okqn.spec > "$TOP/SPECS/okqn.spec"
 mkdir -p rpm

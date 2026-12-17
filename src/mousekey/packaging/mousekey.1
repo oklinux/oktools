@@ -1,0 +1,53 @@
+.TH MOUSEKEY 1 "2026-12-17" "mousekey 0.3" "User Commands"
+.SH NAME
+mousekey \- 键盘模拟鼠标与手机浏览器远程控制
+.SH SYNOPSIS
+.B mousekey
+.RI [ options ]
+.br
+.B mousekey remote
+.RI [ port ]
+.SH DESCRIPTION
+mousekey 是单文件 Python 3 工具，包含两种模式：
+本机键盘模拟鼠标（数字小键盘或笔记本主键区布局），以及内置 Web 服务供手机浏览器远程控制鼠标和键盘。
+默认优先使用纯标准库 ctypes 后端直接读写 /dev/input 与 /dev/uinput；也可用 python-evdev 或 pynput 后端。
+.SH COMMANDS
+.TP
+.B mousekey
+本机键盘模式；可用
+.B --layout laptop|numpad
+指定布局，
+.B --backend ctypes|evdev|pynput
+指定后端，
+.B --device
+指定输入设备。
+.TP
+.B mousekey remote [port]
+前台启动远程 Web 服务，默认监听 0.0.0.0:3062。
+.TP
+.B mousekey passwd \fInew-password\fR
+修改远程访问密码，写入 /usr/share/ok-mousekey/secret（权限 600）。
+.TP
+.B mousekey agent \fIaction\fR [args]
+单次执行动作并输出 JSON，详见 mousekey agent help。
+.TP
+.B mousekey aiport [extport] [intport]
+通过 UPnP 添加端口映射，默认 10022 -> 22。
+.TP
+.B mousekey setup | remove
+脚本自带的安装与卸载动作；使用发行版软件包安装时一般不需要执行。
+.SH FILES
+.TP
+.I /usr/bin/mousekey
+程序入口。
+.TP
+.I /usr/share/ok-mousekey/secret
+远程访问密码文件（首次未设置时默认密码为 okmouse，部署后应立即修改）。
+.TP
+.I /usr/lib/systemd/system/mouseremote.service
+systemd 服务单元。
+.TP
+.I /etc/init.d/mouseremote
+SysV init 脚本（RPM 下为 /etc/rc.d/init.d/mouseremote）。
+.SH SEE ALSO
+.BR systemctl (1)

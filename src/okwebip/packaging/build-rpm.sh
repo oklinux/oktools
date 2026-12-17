@@ -9,9 +9,9 @@ command -v rpmbuild >/dev/null || { echo "没装 rpmbuild（dnf install rpm-buil
 
 TOP=$(mktemp -d)
 trap 'rm -rf "$TOP"' EXIT
-mkdir -p "$TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} "$TOP/STAGE/okwebip-$VER"
+mkdir -p "$TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} "$TOP/STAGE/okwebip-$VER/src/okwebip"
 cp -a okwebip.py README.md "$TOP/STAGE/okwebip-$VER/"
-cp -a src/okwebip/packaging "$TOP/STAGE/okwebip-$VER/"
+cp -a src/okwebip/packaging "$TOP/STAGE/okwebip-$VER/src/okwebip/"
 tar czf "$TOP/SOURCES/okwebip-$VER.tar.gz" -C "$TOP/STAGE" "okwebip-$VER"
 sed "s/^Version:.*/Version:        $VER/" src/okwebip/packaging/okwebip.spec > "$TOP/SPECS/okwebip.spec"
 mkdir -p rpm

@@ -9,9 +9,9 @@ command -v rpmbuild >/dev/null || { echo "没装 rpmbuild（dnf install rpm-buil
 
 TOP=$(mktemp -d)
 trap 'rm -rf "$TOP"' EXIT
-mkdir -p "$TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} "$TOP/STAGE/okapps-$VER"
+mkdir -p "$TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} "$TOP/STAGE/okapps-$VER/src/okapps"
 cp -a okapps README.md "$TOP/STAGE/okapps-$VER/"
-cp -a src/okapps/packaging "$TOP/STAGE/okapps-$VER/"
+cp -a src/okapps/packaging "$TOP/STAGE/okapps-$VER/src/okapps/"
 tar czf "$TOP/SOURCES/okapps-$VER.tar.gz" -C "$TOP/STAGE" "okapps-$VER"
 sed "s/^Version:.*/Version:        $VER/" src/okapps/packaging/okapps.spec > "$TOP/SPECS/okapps.spec"
 mkdir -p rpm
