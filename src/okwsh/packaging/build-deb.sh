@@ -29,7 +29,7 @@ Maintainer: oklinux <oklinux@users.noreply.github.com>
 Installed-Size: $(du -sk "$ROOT" | cut -f1)
 Section: admin
 Priority: optional
-Depends: python3 (>= 3.8), libpam0g
+Depends: python3 (>= 3.6), libpam0g
 Recommends: tigervnc-standalone-server
 Homepage: https://github.com/oklinux/oktools
 Description: browser-based local WebShell (terminal, file manager, virtual display)

@@ -38,11 +38,19 @@ import threading
 import time
 import uuid
 import zlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+try:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+except ImportError:  # Python 3.6 没有 ThreadingHTTPServer
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from socketserver import ThreadingMixIn
+
+    class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-VERSION = "0.5.1"
+VERSION = "0.5.2"
 BASE = Path(__file__).resolve().parent
 STATIC = BASE / "static"
 DEFAULT_CONFIG = os.environ.get("OKWSH_CONFIG") or os.path.expanduser("~/.config/okwsh/config.json")
@@ -1479,7 +1487,8 @@ def _sysv_script(py, script, cfg):
 
 def _run_quiet(cmd):
     try:
-        return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              universal_newlines=True)
     except OSError as e:
         class R:
             returncode = 127

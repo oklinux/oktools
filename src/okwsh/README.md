@@ -5,7 +5,7 @@
 里操作，文件面板也是本机文件系统（权限按登录用户）。
 
 **单文件交付**：`okwsh` 一个文件（可执行、无扩展名）即完整程序，前端资源（xterm.js、noVNC）已压缩内嵌；
-零第三方 Python 依赖：只用标准库。
+兼容 Python 3.6+，零第三方 Python 依赖：只用标准库。
 - Web / WebSocket：标准库 `http.server`（多线程）
 - 终端：pty 直接运行登录用户的 shell（需要以该用户或 root 运行 okwsh；root 运行时可切换到登录用户）
 - 系统账号校验：ctypes 直调 `libpam.so.0`
