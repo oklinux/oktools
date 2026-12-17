@@ -1,10 +1,10 @@
 #!/bin/sh
 # 用 dpkg-deb 直接组包，不依赖 debhelper。
-# 用法：packaging/build-deb.sh [版本号]   产物落在 dist/
+# 用法：packaging/build-deb.sh [版本号]   产物落在仓库根 deb/
 set -e
 cd "$(dirname "$0")/.."
 VER=${1:-$(./okwsh version | awk '{print $2}')}
-ARCH=${ARCH:-$(dpkg --print-architecture)}
+ARCH=${ARCH:-all}
 command -v dpkg-deb >/dev/null || { echo "缺少 dpkg-deb" >&2; exit 1; }
 
 ROOT=$(mktemp -d)
@@ -89,8 +89,8 @@ POSTRM
 chmod 755 "$ROOT/DEBIAN/postinst" "$ROOT/DEBIAN/prerm" "$ROOT/DEBIAN/postrm"
 echo "/etc/okwsh/config.json" > "$ROOT/DEBIAN/conffiles"
 
-mkdir -p dist
-OUT="dist/okwsh_${VER}_${ARCH}.deb"
+mkdir -p ../../deb
+OUT="../../deb/okwsh_${VER}_${ARCH}.deb"
 dpkg-deb --root-owner-group -Zxz --build "$ROOT" "$OUT" >/dev/null
 echo "已生成 $OUT"
 dpkg-deb -c "$OUT" | awk '{print $1, $6}' | sed '/^$/d'

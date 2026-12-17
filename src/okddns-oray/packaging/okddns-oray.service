@@ -1,0 +1,12 @@
+[Unit]
+Description=贝锐（花生壳）DDNS 更新
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/okddns-oray start
+ExecStop=/usr/bin/okddns-oray stop
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

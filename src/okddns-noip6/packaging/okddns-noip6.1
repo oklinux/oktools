@@ -1,0 +1,19 @@
+.TH OKDDNS-NOIP6 1 "2026-12-17" "okddns-noip6 0.1.0" "User Commands"
+.SH NAME
+okddns-noip6 \- 每步（meibu）IPv6 DDNS 与 IPv6 默认路由维护
+.SH SYNOPSIS
+.B okddns-noip6
+.RI [ options ]
+.SH DESCRIPTION
+守护循环，维护 IPv6 默认路由，并在全局 IPv6 地址变化时向每步（meibu）上报。
+.PP
+安装路径：/usr/bin/okddns-noip6；详细用法见 https://github.com/oklinux/oktools 的 README 文档：
+.I /usr/share/doc/okddns-noip6/README.md
+.SH SERVICE
+作为 okddns-noip6 服务运行；systemd 单元位于 /usr/lib/systemd/system/okddns-noip6.service，
+SysV 脚本位于 /etc/init.d/okddns-noip6（RPM 下为 /etc/rc.d/init.d/okddns-noip6）。
+.TP
+.I /etc/noip.cnf
+配置文件。
+.SH SEE ALSO
+.BR systemctl (1)

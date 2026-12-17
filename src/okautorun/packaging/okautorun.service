@@ -1,0 +1,11 @@
+[Unit]
+Description=开机自启框架（执行 /etc/okautorun）
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/okautorun startsrv
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

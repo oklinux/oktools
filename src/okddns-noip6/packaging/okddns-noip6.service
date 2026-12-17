@@ -1,0 +1,12 @@
+[Unit]
+Description=每步（meibu）IPv6 DDNS 与 IPv6 默认路由维护
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/okddns-noip6 start
+ExecStop=/usr/bin/okddns-noip6 stop
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

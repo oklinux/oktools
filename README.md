@@ -16,6 +16,28 @@ othertools/
 根目录下的都是单文件成品：okgnb、okwebview 这类把自己要用的源码/二进制内嵌在
 脚本里，拷贝即用。`src/` 只放需要整目录维护的多文件源码（okrp、okwsh 打包）。
 
+## deb / rpm 规范化打包
+
+所有以 `ok` 开头的工具都按 deb / rpm 规范打包，每个工具的打包文件位于 `src/<工具>/packaging/`：
+
+```
+packaging/
+├── build-deb.sh        dpkg-deb 直接组包，产物放仓库根 deb/，不依赖 debhelper
+├── build-rpm.sh        rpmbuild 组包，产物放仓库根 rpm/（需安装 rpm-build）
+├── <工具>.spec         RPM spec（noarch）
+├── <工具>.1            man 手册
+├── copyright           MIT 版权信息
+└── *.service / *.init / *.config   服务型工具的系统集成文件
+```
+
+用法：`sh src/<工具>/packaging/build-deb.sh [版本号]`，然后 `dpkg -i deb/<工具>_<版本>_all.deb`。
+
+- 安装布局：可执行文件 `/usr/bin/<工具>`（`okwebip.py` 安装为 `okwebip`，去掉 `.py`）、man 手册 `/usr/share/man/man1/<工具>.1.gz`、文档 `/usr/share/doc/<工具>/`（README + copyright）。
+- 服务型工具：`okwsh`、`okautorun`、`okwebip` 安装后自动启用并启动；`okddns-noip6`、`okddns-oray` 只安装 unit / init 脚本，需先配置 `/etc/noip.cnf` 或 `/etc/okddns-oray-<域名>.cnf` 再手动启用。systemd 单元在 `/usr/lib/systemd/system/`，SysV 脚本在 `/etc/init.d/`（RPM 下 `/etc/rc.d/init.d/`）。
+- 配置文件（`/etc/okautorun`、`/etc/noip.cnf`、`/etc/okwsh/config.json`）登记为 conffile（RPM 用 `%config(noreplace)`），升级不覆盖用户修改。
+- 版本号：`okgnb` 1.5.0.c、`okrp` 0.8.2、`okwsh` 0.5.2，其余无版本字段的工具统一从 0.1.0 起。
+- 已构建好的全架构 deb 直接放在仓库根 `deb/` 目录。
+
 ## 工具一览
 
 | 工具 | 语言 | 用途 |
@@ -27,8 +49,8 @@ othertools/
 | okwebip.py | python3 | 按账号记录客户机最新 IP 的 Web 服务 |
 | okapps | bash | apt 本地镜像与私有 deb 仓库构建、deb 打包改造 |
 | okrp | sh + C | 隧道与反向代理：okrp-install-0.8.1 单文件，内嵌 C 源码、现场编译，运行零 Python 依赖 |
-| okpkg | bash | 在 Slackware 上转换安装 deb 包 |
-| okssh | bash | SSH 主机信息管理与自动输密码（含 scp/VNC 辅助） |
+| okpkg | python3 | 在 Slackware 上转换安装 deb 包 |
+| okssh | python3 | SSH 主机信息管理与自动输密码（含 scp/VNC 辅助） |
 | okvncs | bash | VNC/xrdp 远程桌面部署，配合 frp 暴露端口 |
 | okautorun | bash | 通用开机自启：执行 `/etc/okautorun` 中的命令 |
 | okgit | bash | 一键提交并推送，带凭据缓存 |
@@ -240,8 +262,8 @@ okwsh service status | uninstall
 deb/rpm 打包（`src/okwsh/packaging/`）：按发行版常规布局安装到 `/usr/bin/okwsh`、`/etc/okwsh/config.json`、`/usr/lib/systemd/system/okwsh.service`、`/etc/init.d/okwsh`（RPM 下 `/etc/rc.d/init.d/okwsh`）、`/usr/share/man/man1/okwsh.1.gz`、`/usr/share/doc/okwsh/`，SysV 日志 `/var/log/okwsh/okwsh.log`。
 
 ```bash
-src/okwsh/packaging/build-deb.sh     # 生成 dist/okwsh_<版本>_<架构>.deb
-src/okwsh/packaging/build-rpm.sh     # 生成 dist/okwsh-<版本>-1.<dist>.noarch.rpm
+src/okwsh/packaging/build-deb.sh     # 生成 deb/okwsh_<版本>_all.deb
+src/okwsh/packaging/build-rpm.sh     # 生成 rpm/okwsh-<版本>-1.<dist>.noarch.rpm
 ```
 
 ### okvncs

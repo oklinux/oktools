@@ -1,0 +1,13 @@
+.TH OKPKG 1 "2026-12-17" "okpkg 0.1.0" "User Commands"
+.SH NAME
+okpkg \- 在 Slackware 上转换安装 deb 包
+.SH SYNOPSIS
+.B okpkg
+.RI [ options ]
+.SH DESCRIPTION
+解析并拆开 deb，按 Slackware 布局重打成 txz，再交给 installpkg/upgradepkg，同时提供仓库索引、下载与安全检查。
+.PP
+安装路径：/usr/bin/okpkg；详细用法见 https://github.com/oklinux/oktools 的 README 文档：
+.I /usr/share/doc/okpkg/README.md
+.SH SEE ALSO
+.BR systemctl (1)

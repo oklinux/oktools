@@ -1,0 +1,17 @@
+[Unit]
+Description=按账号记录客户机最新 IP 的 Web 服务
+After=network.target
+
+[Service]
+Type=simple
+User=okwebip
+Group=okwebip
+StateDirectory=okwebip
+Environment=IPR_ADMIN_PATH=address
+Environment=IPR_PORT=3099
+ExecStart=/usr/bin/python3 /usr/bin/okwebip
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

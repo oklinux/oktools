@@ -1,0 +1,4 @@
+# /etc/okddns-oray-<域名>.cnf
+addr=你的域名
+user=用户名
+pass=密码

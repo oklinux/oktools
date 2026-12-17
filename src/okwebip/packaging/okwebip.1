@@ -1,0 +1,16 @@
+.TH OKWEBIP 1 "2026-12-17" "okwebip 0.1.0" "User Commands"
+.SH NAME
+okwebip \- 按账号记录客户机最新 IP 的 Web 服务
+.SH SYNOPSIS
+.B okwebip
+.RI [ options ]
+.SH DESCRIPTION
+按账号记录最新访问 IP 的轻量 Web 服务（默认端口 3099，可环境变量 IPR_PORT/IPR_ADMIN_PATH 覆盖），并可生成客户机上报脚本。
+.PP
+安装路径：/usr/bin/okwebip；详细用法见 https://github.com/oklinux/oktools 的 README 文档：
+.I /usr/share/doc/okwebip/README.md
+.SH SERVICE
+作为 okwebip 服务运行；systemd 单元位于 /usr/lib/systemd/system/okwebip.service，
+SysV 脚本位于 /etc/init.d/okwebip（RPM 下为 /etc/rc.d/init.d/okwebip）。
+.SH SEE ALSO
+.BR systemctl (1)
