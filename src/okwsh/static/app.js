@@ -11,7 +11,10 @@ const THEME = {
   brightBlue: '#7cc0ff', brightMagenta: '#d99aec', brightCyan: '#7ad0db', brightWhite: '#ffffff',
 };
 
-const state = { user: '', fontSize: 14, tabs: new Map(), active: null, seq: 0, view: 'term' };
+const state = {
+  user: '', fontSize: 14, tabs: new Map(), active: null, seq: 0, view: 'term',
+  sftp: null, sftpError: '', unloading: false,
+};
 
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -72,12 +75,12 @@ $('login-form').addEventListener('submit', async (ev) => {
   }
 });
 
-function enterApp() {
+async function enterApp() {
   $('login').classList.add('hidden');
   $('app').classList.remove('hidden');
   $('st-user').textContent = state.user ? state.user + '@本机' : '';
-  if (!state.tabs.size) connectLocal();
   setView(state.view);
+  await loadSessions();
   updateStatus();
 }
 
@@ -101,7 +104,33 @@ $('btn-logout').addEventListener('click', async () => {
   location.reload();
 });
 
-// ---- 终端标签（本机 shell） ------------------------------------------------
+// ---- 主视图标签（命令行 / 文件管理） ---------------------------------------
+
+function setView(view) {
+  if (view !== 'files') view = 'term';
+  state.view = view;
+  $('app').classList.toggle('view-files', view === 'files');
+  document.querySelectorAll('.view-tab').forEach((b) => {
+    b.classList.toggle('active', b.dataset.view === view);
+  });
+  $('workspace').classList.toggle('active', view === 'term');
+  $('files-view').classList.toggle('active', view === 'files');
+  if (view === 'files') {
+    loadSftp(state.sftp ? state.sftp.path : '');
+  } else {
+    requestAnimationFrame(() => {
+      const t = state.tabs.get(state.active);
+      if (t) { try { t.fit.fit(); t.term.focus(); } catch (e) { /* ignore */ } }
+    });
+  }
+  updateModeButton();
+}
+
+document.querySelectorAll('.view-tab').forEach((b) => {
+  b.addEventListener('click', () => setView(b.dataset.view));
+});
+
+// ---- 终端会话（服务端持久化，浏览器重开后重新挂接） ------------------------
 
 // 虚拟显示器分辨率由浏览器决定：取图形区域的可视尺寸 × 设备像素比
 function guiSize() {
@@ -114,8 +143,7 @@ function guiSize() {
   return { w: clamp(cw * dpr, 320, 3840), h: clamp(ch * dpr, 240, 2160) };
 }
 
-function connectLocal() {
-  state.seq += 1;
+function createTabShell(name) {
   const tabId = 't' + Math.random().toString(36).slice(2, 8);
   const wrap = document.createElement('div');
   wrap.className = 'term-wrap';
@@ -139,100 +167,186 @@ function connectLocal() {
   term.loadAddon(fit);
   term.open(wrap);
 
-  const name = '终端 ' + state.seq;
   const tab = {
     id: tabId, name, term, fit, ws: null, el: wrap, guiEl: guiWrap,
-    sid: null, status: 'connecting', err: '', sftp: null, sftpError: '',
-    mode: 'term', gui: false, display: '', rfb: null,
+    sid: null, status: 'connecting', err: '', mode: 'term',
+    gui: false, display: '', rfb: null,
+    reconnectTimer: null, manualClose: false, exited: false, failed: false,
   };
   state.tabs.set(tabId, tab);
-  showTab(tabId);
-  try { fit.fit(); } catch (e) { /* 容器还没布局好 */ }
 
-  const cols = term.cols || 80, rows = term.rows || 24;
-  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const gs = guiSize();
-  const url = proto + '//' + location.host + '/ws/terminal?cols=' + cols + '&rows=' + rows
-    + '&gw=' + gs.w + '&gh=' + gs.h;
-  let ws;
-  try { ws = new WebSocket(url); }
-  catch (e) { tab.status = 'error'; tab.err = 'WebSocket 无法建立'; updateStatus(); return; }
-  ws.binaryType = 'arraybuffer';
-  tab.ws = ws;
-
-  term.onData((d) => { if (ws.readyState === WebSocket.OPEN) ws.send(TE.encode(d)); });
-  term.onResize(({ cols: c, rows: r }) => {
-    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'resize', cols: c, rows: r }));
+  term.onData((d) => {
+    if (tab.ws && tab.ws.readyState === WebSocket.OPEN) tab.ws.send(TE.encode(d));
+  });
+  term.onResize(({ cols, rows }) => {
+    if (tab.ws && tab.ws.readyState === WebSocket.OPEN) {
+      tab.ws.send(JSON.stringify({ type: 'resize', cols, rows }));
+    }
     if (state.active === tabId) updateStatus();
   });
   bindContextMenu(tab);
+  return tab;
+}
+
+function findTabBySid(sid) {
+  for (const t of state.tabs.values()) {
+    if (t.sid === sid) return t;
+  }
+  return null;
+}
+
+async function loadSessions() {
+  let list = [];
+  try {
+    const r = await api('/api/sessions');
+    list = r.sessions || [];
+  } catch (e) {
+    if (e.message !== '需要登录') {
+      $('welcome').classList.remove('hidden');
+    }
+    return;
+  }
+  let firstId = null;
+  for (const s of list) {
+    if (findTabBySid(s.sid)) continue;
+    const tab = createTabShell(s.name || '会话');
+    tab.sid = s.sid;
+    tab.name = s.name || tab.name;
+    tab.gui = !!s.gui;
+    tab.display = s.display || '';
+    tab.status = 'connecting';
+    if (!firstId) firstId = tab.id;
+    renderTabs();
+    attachTerminal(tab, s.sid);
+  }
+  if (!state.active && firstId) {
+    showTab(firstId);
+  } else if (!state.tabs.size) {
+    $('welcome').classList.remove('hidden');
+    renderTabs();
+    updateStatus();
+  }
+}
+
+function attachTerminal(tab, sid) {
+  if (tab.reconnectTimer) { clearTimeout(tab.reconnectTimer); tab.reconnectTimer = null; }
+  if (tab.ws) {
+    const old = tab.ws;
+    tab.ws = null;
+    old.onmessage = null;
+    old.onerror = null;
+    old.onclose = null;
+    try { old.close(); } catch (e) { /* ignore */ }
+  }
+
+  let cols = tab.term.cols || 80, rows = tab.term.rows || 24;
+  if (state.view === 'term' && state.active === tab.id) {
+    try { tab.fit.fit(); } catch (e) { /* ignore */ }
+    cols = tab.term.cols || cols;
+    rows = tab.term.rows || rows;
+  }
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const gs = guiSize();
+  let url = proto + '//' + location.host + '/ws/terminal?cols=' + cols + '&rows=' + rows
+    + '&gw=' + gs.w + '&gh=' + gs.h;
+  if (sid) url += '&sid=' + encodeURIComponent(sid);
+
+  let ws;
+  try { ws = new WebSocket(url); }
+  catch (e) {
+    tab.status = 'error';
+    tab.err = 'WebSocket 无法建立';
+    tab.failed = true;
+    updateStatus();
+    return;
+  }
+  ws.binaryType = 'arraybuffer';
+  tab.ws = ws;
+  tab.status = 'connecting';
+  tab.err = '';
+  tab.exited = false;
+  tab.failed = false;
+  updateStatus();
+  renderTabs();
 
   ws.onmessage = (ev) => {
+    if (tab.ws !== ws) return;
     if (typeof ev.data === 'string') {
       let j;
       try { j = JSON.parse(ev.data); } catch (e) { return; }
       if (j.type === 'connected') {
         tab.sid = j.sid;
+        tab.name = j.name || tab.name;
         tab.status = 'connected';
+        tab.err = '';
+        tab.exited = false;
+        tab.failed = false;
         tab.gui = !!j.gui;
         tab.display = j.display || '';
+        if (!tab.gui) tab.mode = 'term';
         updateStatus();
         updateModeButton();
-        loadSftp('');
+        renderTabs();
+        if (state.active === tab.id && state.view === 'term') {
+          requestAnimationFrame(() => {
+            try { tab.fit.fit(); } catch (e) { /* ignore */ }
+          });
+        }
       } else if (j.type === 'error') {
         tab.status = 'error';
-        tab.err = j.message || '打开终端失败';
-        term.writeln('\r\n\x1b[31m' + tab.err + '\x1b[0m');
+        tab.err = j.message || '打开会话失败';
+        tab.failed = true;
+        tab.term.writeln('\r\n\x1b[31m' + tab.err + '\x1b[0m');
         updateStatus();
+        renderTabs();
       } else if (j.type === 'exit') {
         tab.status = 'closed';
-        term.writeln('\r\n\x1b[33m[终端已退出]\x1b[0m');
+        tab.exited = true;
+        tab.term.writeln('\r\n\x1b[33m[会话已结束]\x1b[0m');
         updateStatus();
-        renderSftp();
+        renderTabs();
       }
     } else {
-      term.write(new Uint8Array(ev.data));
+      tab.term.write(new Uint8Array(ev.data));
     }
   };
+
   ws.onclose = () => {
-    if (tab.status === 'connected' || tab.status === 'connecting') {
-      tab.status = 'closed';
+    if (tab.ws !== ws) return;
+    tab.ws = null;
+    if (tab.manualClose || tab.exited || tab.failed || state.unloading) return;
+    if (tab.sid) {
+      tab.status = 'connecting';
+      tab.err = '连接断开，正在重连…';
       updateStatus();
+      renderTabs();
+      tab.reconnectTimer = setTimeout(() => {
+        tab.reconnectTimer = null;
+        if (tab.manualClose || state.tabs.get(tab.id) !== tab) return;
+        if (state.view === 'term' && state.active === tab.id) {
+          try { tab.fit.fit(); } catch (e) { /* ignore */ }
+        }
+        attachTerminal(tab, tab.sid);
+      }, 1500);
+    } else {
+      tab.status = 'error';
+      tab.err = '连接已断开';
+      tab.failed = true;
+      updateStatus();
+      renderTabs();
     }
   };
   ws.onerror = () => {
-    if (tab.status === 'connecting') { tab.status = 'error'; tab.err = '连接出错'; updateStatus(); }
+    if (tab.ws === ws && tab.status === 'connecting') tab.err = '连接出错';
   };
-
-  renderTabs();
-  term.focus();
 }
 
-function setView(view) {
-  if (view !== 'files') view = 'term';
-  state.view = view;
-  $('app').classList.toggle('view-files', view === 'files');
-  document.querySelectorAll('.view-tab').forEach((b) => {
-    b.classList.toggle('active', b.dataset.view === view);
-  });
-  $('workspace').classList.toggle('active', view === 'term');
-  $('files-view').classList.toggle('active', view === 'files');
-  if (view === 'files') {
-    const t = state.tabs.get(state.active);
-    if (t && t.sid) loadSftp(t.sftp ? t.sftp.path : '');
-    else renderSftp();
-  } else {
-    requestAnimationFrame(() => {
-      const t = state.tabs.get(state.active);
-      if (t) { try { t.fit.fit(); t.term.focus(); } catch (e) { /* ignore */ } }
-    });
-  }
-  updateModeButton();
+function connectLocal() {
+  if (state.view !== 'term') setView('term');
+  const tab = createTabShell('新会话…');
+  showTab(tab.id);
+  attachTerminal(tab, null);
 }
-
-document.querySelectorAll('.view-tab').forEach((b) => {
-  b.addEventListener('click', () => setView(b.dataset.view));
-});
 
 function showTab(tabId) {
   state.active = tabId;
@@ -242,7 +356,6 @@ function showTab(tabId) {
   }
   $('welcome').classList.toggle('hidden', state.tabs.size > 0);
   renderTabs();
-  renderSftp();
   updateStatus();
   updateModeButton();
   const tab = state.tabs.get(tabId);
@@ -257,19 +370,37 @@ function showTab(tabId) {
 function closeTab(tabId) {
   const tab = state.tabs.get(tabId);
   if (!tab) return;
+  tab.manualClose = true;
+  if (tab.reconnectTimer) {
+    clearTimeout(tab.reconnectTimer);
+    tab.reconnectTimer = null;
+  }
+  const sid = tab.sid;
+  if (tab.ws) {
+    const old = tab.ws;
+    tab.ws = null;
+    old.onmessage = null;
+    old.onerror = null;
+    old.onclose = null;
+    try { old.close(); } catch (e) { /* ignore */ }
+  }
   stopRfb(tab);
-  try { if (tab.ws) tab.ws.close(); } catch (e) { /* ignore */ }
   try { tab.term.dispose(); } catch (e) { /* ignore */ }
   tab.el.remove();
   tab.guiEl.remove();
   state.tabs.delete(tabId);
+  if (sid) {
+    api('/api/sessions/close', { method: 'POST', body: { sid } }).catch(() => {});
+  }
   if (state.active === tabId) {
     const next = state.tabs.keys().next().value || null;
     state.active = next;
     if (next) showTab(next);
     else {
       $('welcome').classList.remove('hidden');
-      renderTabs(); renderSftp(); updateStatus(); updateModeButton();
+      renderTabs();
+      updateStatus();
+      updateModeButton();
     }
   } else {
     renderTabs();
@@ -350,10 +481,13 @@ function renderTabs() {
   box.innerHTML = '';
   for (const [id, t] of state.tabs) {
     const d = document.createElement('div');
-    d.className = 'tab' + (id === state.active ? ' active' : '');
-    d.innerHTML = '<span class="name">' + esc(t.name) + '</span><span class="x" title="关闭">×</span>';
+    let cls = 'tab' + (id === state.active ? ' active' : '');
+    if (t.status === 'connecting') cls += ' pending';
+    if (t.status === 'error' || t.status === 'closed') cls += ' dead';
+    d.className = cls;
+    d.innerHTML = '<span class="name">' + esc(t.name) + '</span><span class="x" title="关闭会话">×</span>';
     d.addEventListener('click', (ev) => {
-      if (ev.target.classList.contains('x')) { closeTab(id); return; }
+      if (ev.target.closest('.x')) { closeTab(id); return; }
       showTab(id);
     });
     box.appendChild(d);
@@ -372,6 +506,7 @@ function updateStatus() {
   if (t.status === 'connected') { cls = 'ok'; label = '已连接'; }
   else if (t.status === 'connecting') { cls = 'wait'; label = '连接中…'; }
   else if (t.status === 'error') { label = '失败: ' + (t.err || ''); }
+  else if (t.status === 'closed') { label = '已结束'; }
   c.innerHTML = '<span class="dot ' + cls + '"></span>' + esc(t.name) + ' · ' + esc(label);
   $('st-size').textContent = t.term.cols + '×' + t.term.rows;
 }
@@ -415,21 +550,18 @@ function bindContextMenu(tab) {
   });
 }
 
-// ---- 本机文件面板 -----------------------------------------------------------
+// ---- 本机文件面板（与终端会话解耦，按登录用户访问家目录） --------------------
 
 async function loadSftp(path) {
-  const t = state.tabs.get(state.active);
-  if (!t || !t.sid) { renderSftp(); return; }
-  const q = path || (t.sftp ? t.sftp.path : '');
+  const q = path || (state.sftp ? state.sftp.path : '');
   try {
-    const j = await api('/api/sftp/list?sid=' + encodeURIComponent(t.sid) + '&path=' + encodeURIComponent(q || '.'));
-    t.sftp = { path: j.path, parent: j.parent, home: j.home, items: j.items };
-    t.sftpError = '';
+    const j = await api('/api/sftp/list?path=' + encodeURIComponent(q || '.'));
+    state.sftp = { path: j.path, parent: j.parent, home: j.home, items: j.items };
+    state.sftpError = '';
   } catch (e) {
-    t.sftpError = e.message;
-    if (!t.sftp) t.sftp = { path: q || '/', parent: '/', home: '', items: [] };
+    state.sftpError = e.message;
   }
-  if (state.active === t.id) renderSftp();
+  if (state.view === 'files') renderSftp();
 }
 
 function joinPath(dir, name) {
@@ -443,34 +575,35 @@ function parentOf(p) {
 }
 
 function renderSftp() {
-  const t = state.tabs.get(state.active);
-  const box = $('sftp');
   const ul = $('sftp-list');
-  if (!t || !t.sid || !t.sftp) {
-    $('sftp-path').textContent = '';
-    ul.innerHTML = '<li class="empty-tip">' + (t ? '正在连接本机…' : '暂无终端会话，请先到“命令行”新建终端') + '</li>';
-    return;
-  }
-  $('sftp-path').textContent = t.sftp.path || '/';
-  $('sftp-path').title = t.sftp.home ? ('家目录 ' + t.sftp.home) : '';
   ul.innerHTML = '';
-  if (t.sftpError) {
-    const d = document.createElement('div');
+  $('sftp-path').textContent = state.sftp ? (state.sftp.path || '/') : '';
+  $('sftp-path').title = state.sftp && state.sftp.home ? ('家目录 ' + state.sftp.home) : '';
+  if (state.sftpError) {
+    const d = document.createElement('li');
     d.className = 'empty-tip';
-    d.textContent = t.sftpError;
+    d.textContent = state.sftpError;
     ul.appendChild(d);
     return;
   }
-  if (!t.sftp.items.length) {
-    const d = document.createElement('div');
+  if (!state.sftp) {
+    const d = document.createElement('li');
+    d.className = 'empty-tip';
+    d.textContent = '正在加载…';
+    ul.appendChild(d);
+    return;
+  }
+  if (!state.sftp.items.length) {
+    const d = document.createElement('li');
     d.className = 'empty-tip';
     d.textContent = '空目录';
     ul.appendChild(d);
     return;
   }
-  for (const f of t.sftp.items) {
-    const full = joinPath(t.sftp.path, f.name);
-    const dl = '/api/sftp/download?sid=' + encodeURIComponent(t.sid) + '&path=' + encodeURIComponent(full);
+  const isTouch = window.matchMedia && window.matchMedia('(hover: none)').matches;
+  for (const f of state.sftp.items) {
+    const full = joinPath(state.sftp.path, f.name);
+    const dl = '/api/sftp/download?path=' + encodeURIComponent(full);
     const li = document.createElement('li');
     li.className = f.is_dir ? 'dir' : '';
     li.innerHTML =
@@ -481,26 +614,38 @@ function renderSftp() {
       (f.is_dir ? '' : '<a title="下载" href="' + dl + '">⬇</a>') +
       '<button data-act="ren" title="重命名">✎</button>' +
       '<button data-act="del" title="删除">🗑</button></span>';
-    if (f.is_dir) li.addEventListener('click', () => loadSftp(full));
-    else li.addEventListener('dblclick', (ev) => {
-      if (ev.target.closest('button')) return;
-      window.location.href = dl;
-    });
+    if (f.is_dir) {
+      li.addEventListener('click', (ev) => {
+        if (ev.target.closest('button') || ev.target.closest('.facts')) return;
+        loadSftp(full);
+      });
+    } else {
+      li.addEventListener('dblclick', (ev) => {
+        if (ev.target.closest('button') || ev.target.closest('.facts')) return;
+        window.location.href = dl;
+      });
+      if (isTouch) {
+        li.addEventListener('click', (ev) => {
+          if (ev.target.closest('button') || ev.target.closest('.facts')) return;
+          window.location.href = dl;
+        });
+      }
+    }
     li.querySelectorAll('button').forEach((b) => b.addEventListener('click', async (ev) => {
       ev.stopPropagation();
       if (b.dataset.act === 'ren') {
         const nn = prompt('新名称', f.name);
         if (!nn || nn === f.name) return;
         try {
-          await api('/api/sftp/rename?sid=' + encodeURIComponent(t.sid), { method: 'POST', body: { old: full, new: joinPath(parentOf(full), nn) } });
-          loadSftp(t.sftp.path);
+          await api('/api/sftp/rename', { method: 'POST', body: { old: full, new: joinPath(parentOf(full), nn) } });
+          loadSftp(state.sftp.path);
         } catch (e) { alert('重命名失败: ' + e.message); }
       } else if (b.dataset.act === 'del') {
         const tip = '删除 ' + f.name + ' ？' + (f.is_dir ? '\n（目录会连同里面全部内容一起删除）' : '');
         if (!confirm(tip)) return;
         try {
-          await api('/api/sftp/remove?sid=' + encodeURIComponent(t.sid), { method: 'POST', body: { path: full } });
-          loadSftp(t.sftp.path);
+          await api('/api/sftp/remove', { method: 'POST', body: { path: full } });
+          loadSftp(state.sftp.path);
         } catch (e) { alert('删除失败: ' + e.message); }
       }
     }));
@@ -509,50 +654,47 @@ function renderSftp() {
 }
 
 $('btn-sftp-up').addEventListener('click', () => {
-  const t = state.tabs.get(state.active);
-  if (t && t.sftp) loadSftp(t.sftp.parent || '/');
+  if (state.sftp) loadSftp(state.sftp.parent || '/');
 });
 $('btn-sftp-refresh').addEventListener('click', () => {
-  const t = state.tabs.get(state.active);
-  if (t) loadSftp(t.sftp ? t.sftp.path : '.');
+  loadSftp(state.sftp ? state.sftp.path : '');
 });
 $('btn-sftp-mkdir').addEventListener('click', async () => {
-  const t = state.tabs.get(state.active);
-  if (!t || !t.sid || !t.sftp) return;
+  if (!state.sftp) return;
   const nn = prompt('新目录名称');
   if (!nn) return;
   try {
-    await api('/api/sftp/mkdir?sid=' + encodeURIComponent(t.sid), { method: 'POST', body: { path: joinPath(t.sftp.path, nn) } });
-    loadSftp(t.sftp.path);
+    await api('/api/sftp/mkdir', { method: 'POST', body: { path: joinPath(state.sftp.path, nn) } });
+    loadSftp(state.sftp.path);
   } catch (e) { alert('新建目录失败: ' + e.message); }
 });
 $('btn-sftp-upload').addEventListener('click', () => {
-  const t = state.tabs.get(state.active);
-  if (!t || !t.sid || !t.sftp) return;
+  if (!state.sftp) return;
   $('file-input').click();
 });
 $('file-input').addEventListener('change', async (ev) => {
-  const t = state.tabs.get(state.active);
   const files = Array.from(ev.target.files || []);
   ev.target.value = '';
-  if (!t || !t.sid || !t.sftp || !files.length) return;
+  if (!state.sftp || !files.length) return;
   for (const f of files) {
     try {
       const fd = new FormData();
       fd.append('file', f, f.name);
-      const r = await fetch('/api/sftp/upload?sid=' + encodeURIComponent(t.sid) + '&path=' + encodeURIComponent(t.sftp.path), { method: 'POST', body: fd });
+      const r = await fetch('/api/sftp/upload?path=' + encodeURIComponent(state.sftp.path), { method: 'POST', body: fd });
       let j = {};
       try { j = await r.json(); } catch (e) { /* ignore */ }
       if (r.status === 401) { showLogin(); return; }
       if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
     } catch (e) { alert('上传 ' + f.name + ' 失败: ' + e.message); }
   }
-  loadSftp(t.sftp.path);
+  loadSftp(state.sftp.path);
 });
 
-// ---- 工具栏 / 字号 / 侧栏 ---------------------------------------------------
+// ---- 工具栏 / 字号 / 新会话 -------------------------------------------------
 
 $('btn-new').addEventListener('click', () => connectLocal());
+$('btn-welcome-new').addEventListener('click', () => connectLocal());
+
 function setFont(delta) {
   state.fontSize = Math.min(28, Math.max(10, state.fontSize + delta));
   for (const t of state.tabs.values()) t.term.options.fontSize = state.fontSize;
@@ -573,5 +715,13 @@ window.addEventListener('keydown', (ev) => {
   if (ev.ctrlKey && (ev.key === '=' || ev.key === '+')) { ev.preventDefault(); setFont(1); }
   if (ev.ctrlKey && ev.key === '-') { ev.preventDefault(); setFont(-1); }
 });
+
+window.addEventListener('pagehide', () => {
+  state.unloading = true;
+  for (const t of state.tabs.values()) {
+    if (t.reconnectTimer) { clearTimeout(t.reconnectTimer); t.reconnectTimer = null; }
+  }
+});
+window.addEventListener('pageshow', () => { state.unloading = false; });
 
 boot();

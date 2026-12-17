@@ -53,10 +53,16 @@ header {
   cursor: pointer; white-space: nowrap; color: #aeb6c2; user-select: none;
 }
 .tab.active { background: #0f1115; color: #fff; border-color: #363d49; }
+.tab.pending .name { opacity: .65; }
+.tab.dead .name { color: #8b95a5; text-decoration: line-through; }
 .tab .name { overflow: hidden; text-overflow: ellipsis; }
-.tab .x { opacity: .55; font-size: 14px; line-height: 1; padding: 0 2px; border-radius: 3px; }
+.tab .x {
+  opacity: .6; font-size: 15px; line-height: 1; min-width: 18px; height: 18px;
+  display: inline-flex; align-items: center; justify-content: center; border-radius: 3px;
+}
 .tab .x:hover { opacity: 1; background: #3a4150; }
-#btn-new { font-size: 16px; padding: 1px 9px 3px; }
+#btn-new { font-size: 13px; padding: 0 10px; height: 26px; white-space: nowrap; flex: none; }
+#welcome button.primary { margin-top: 4px; padding: 8px 20px; font-size: 14px; }
 
 #main { flex: 1; display: flex; min-height: 0; }
 .view-panel { display: none; flex: 1; min-width: 0; min-height: 0; }
@@ -146,12 +152,38 @@ header {
 
 @media (max-width: 640px) {
   .brand { display: none; }
-  header { gap: 4px; padding: 0 6px; }
-  .view-tab { padding: 0 8px; }
-  .tab { max-width: 120px; padding: 4px 6px; }
+  header { height: 46px; gap: 4px; padding: 0 6px; }
+  .view-tab { height: 36px; padding: 0 10px; font-size: 13px; }
+  #tabs { gap: 3px; }
+  .tab { height: 36px; max-width: 120px; padding: 0 2px 0 8px; font-size: 13px; }
+  .tab .x { min-width: 30px; height: 30px; font-size: 17px; }
+  #btn-new { height: 36px; padding: 0 8px; font-size: 13px; }
+  #btn-mode { height: 36px; }
+  #statusbar { height: 46px; gap: 6px; padding: 0 6px; font-size: 12px; overflow-x: auto; white-space: nowrap; }
+  #st-user { display: none; }
+  #statusbar button { min-width: 38px; min-height: 34px; padding: 0 8px; font-size: 13px; }
+  #sftp .side-head { padding: 8px; font-size: 13px; }
+  #sftp .side-head button { min-width: 38px; min-height: 34px; font-size: 15px; }
+  #sftp-path { padding: 2px 10px 6px; }
+  #sftp-list li { min-height: 40px; padding: 4px 8px; gap: 6px; font-size: 14px; }
+  #sftp-list li .facts button, #sftp-list li .facts a {
+    min-width: 34px; min-height: 34px; display: inline-flex; align-items: center; justify-content: center; font-size: 16px;
+  }
+  input, select, textarea { font-size: 16px; }
+  #login form { width: calc(100vw - 32px); max-width: 340px; padding: 22px; }
+  #login input, #login button { min-height: 44px; font-size: 16px; }
+  #welcome button.primary { min-height: 44px; padding: 0 24px; font-size: 15px; }
 }
-@media (hover: none) {
+@media (hover: none), (pointer: coarse) {
   #sftp-list li .facts { display: flex; }
+  button { min-height: 36px; }
+  .view-tab { padding-left: 12px; padding-right: 12px; }
+  .tab .x { min-width: 30px; height: 30px; display: inline-flex; align-items: center; justify-content: center; }
+  #sftp-list li .facts button, #sftp-list li .facts a {
+    min-width: 36px; min-height: 36px; display: inline-flex; align-items: center; justify-content: center;
+  }
+  #statusbar { height: 44px; }
+  #statusbar button { min-width: 38px; min-height: 36px; }
 }
 /* 图形视图（noVNC） */
 .gui-wrap { position: absolute; inset: 0; display: none; background: #000; overflow: hidden; }
