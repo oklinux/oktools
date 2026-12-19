@@ -11,6 +11,7 @@ import os
 import random
 import re
 import shutil
+import signal
 import socket
 import ssl
 import struct
@@ -20,6 +21,8 @@ import time
 import urllib.parse
 import urllib.request
 import zlib
+
+VERSION = '0.1.1'
 
 # ---------------- ED2K / eMule ----------------
 ED2K_TSIZE = 9728000
@@ -1137,14 +1140,16 @@ def run_ed2k(link, out=None, threads=4, timeout=10, verbose=False,
     return True
 
 
-def ed2k_scan_share(root, verbose=False):
+def ed2k_scan_share(root, verbose=False, max_size=256 * 1024 * 1024 * 1024):
     """递归扫描目录，返回可共享的本地文件路径。"""
     out = []
     if not root or not os.path.isdir(root):
         return out
-    max_size = 256 * 1024 * 1024 * 1024
+    skip_suffix = ('.torrent', '.part', '.part.met', '.tmp', '.temp', '.download')
     for dirpath, _, files in os.walk(root):
         for fn in files:
+            if fn.lower().endswith(skip_suffix):
+                continue
             p = os.path.join(dirpath, fn)
             try:
                 if not os.path.isfile(p) or os.path.getsize(p) > max_size:
@@ -2225,7 +2230,8 @@ class BTClient(object):
             raise
 
     def _send_ext(self, sock, metadata_size=None):
-        d = {b'm': {b'ut_metadata': 1, b'ut_pex': 2}, b'v': b'okshareserver/0.1'}
+        d = {b'm': {b'ut_metadata': 1, b'ut_pex': 2},
+             b'v': b'okshareserver/' + VERSION.encode()}
         if metadata_size:
             d[b'metadata_size'] = metadata_size
         sock.sendall(_bt_msg(sock, 20, b'\x00' + bencode(d)))
@@ -2406,7 +2412,7 @@ class BTClient(object):
         })
         sep = '&' if '?' in url else '?'
         req = urllib.request.Request(url + sep + q,
-                                     headers={'User-Agent': 'okshareserver/0.1 BT'})
+                                     headers={'User-Agent': 'okshareserver/' + VERSION + ' BT'})
         opener = (urllib.request.build_opener(
             urllib.request.HTTPSHandler(context=self._ctx))
             if self._ctx else urllib.request.build_opener())
@@ -2787,7 +2793,7 @@ class BTClient(object):
         off = idx * self.piece_len
         req = urllib.request.Request(base,
                                      headers={'Range': 'bytes=%d-%d' % (off, off + length - 1),
-                                              'User-Agent': 'okshareserver/0.1 BT'})
+                                              'User-Agent': 'okshareserver/' + VERSION + ' BT'})
         opener = (urllib.request.build_opener(
             urllib.request.HTTPSHandler(context=self._ctx))
             if self._ctx else urllib.request.build_opener())
@@ -3168,8 +3174,19 @@ def magnet_link(meta):
     ih = hashlib.sha1(bencode(info)).hexdigest()
     name = info.get(b'name', b'').decode('utf-8', 'replace')
     tr = []
+    seen_tr = set()
+    def add_tr(u):
+        u = u.decode('utf-8', 'replace')
+        if u and u not in seen_tr:
+            seen_tr.add(u)
+            tr.append(u)
     if meta.get(b'announce'):
-        tr.append(meta[b'announce'].decode())
+        add_tr(meta[b'announce'])
+    announce_list = meta.get(b'announce-list') or []
+    for tier in announce_list:
+        if isinstance(tier, list):
+            for u in tier:
+                add_tr(u)
     q = [('xt', 'urn:btih:' + ih), ('dn', name)]
     for u in tr:
         q.append(('tr', u))
@@ -3277,7 +3294,8 @@ class ShareServer:
     def __init__(self, share_dir=DEFAULT_SHARE_DIR, bt_port=6881,
                  ed2k_port=4662, kad_port=4672, use_dht=True, use_kad=True,
                  announce=None, iface=None, stun_server=None, punch=True,
-                 verbose=True):
+                 verbose=True, rescan_interval=300, reannounce_interval=1800,
+                 max_file_size=256 * 1024 * 1024 * 1024):
         self.share_dir = share_dir
         self.bt_port = bt_port
         self.ed2k_port = ed2k_port
@@ -3289,50 +3307,118 @@ class ShareServer:
         self.stun_server = stun_server
         self.punch = punch
         self.verbose = verbose
+        self.rescan_interval = max(30, int(rescan_interval))
+        self.reannounce_interval = max(60, int(reannounce_interval))
+        self.max_file_size = max_file_size
         self.seeders = []
+        self.torrent_paths = {}
+        self.failed_torrents = {}
+        self.ed2k_paths = {}
+        self.published_hashes = set()
+        self._ed2k_reported = False
         self.ed_server = None
         self.kad = None
         self._stop = False
+        self._lock = threading.Lock()
+
+    def _handle_signal(self, signum, frame):
+        self._stop = True
 
     def load_torrents(self):
+        self.refresh_torrents()
+
+    def refresh_torrents(self):
         if not os.path.isdir(self.share_dir):
             os.makedirs(self.share_dir, exist_ok=True)
+        for p, seeder in list(self.torrent_paths.items()):
+            try:
+                missing = torrent_missing(seeder.client.meta, self.share_dir)
+            except Exception as e:
+                missing = [('元数据不可用', 0)]
+                self.failed_torrents[p] = str(e)
+            if missing:
+                seeder.close()
+                self.torrent_paths.pop(p, None)
+                with self._lock:
+                    self.seeders = [x for x in self.seeders if x is not seeder]
+                self.failed_torrents[p] = '文件不完整'
+                print('BT 种子文件已缺失，停止做种: %s' % os.path.basename(p))
+        current = set()
         for dirpath, _, files in os.walk(self.share_dir):
             for fn in sorted(files):
                 if not fn.lower().endswith('.torrent'):
                     continue
                 p = os.path.join(dirpath, fn)
+                current.add(p)
+                if p in self.torrent_paths:
+                    continue
                 try:
                     seeder = BTSeeder(p, self.share_dir, port=self.bt_port,
                                       use_dht=self.use_dht, verbose=self.verbose,
                                       iface=self.iface, stun_server=self.stun_server,
                                       punch=self.punch, announce=self.announce)
                     if seeder.start():
-                        self.seeders.append(seeder)
+                        with self._lock:
+                            self.seeders.append(seeder)
+                            self.torrent_paths[p] = seeder
+                            self.failed_torrents.pop(p, None)
                         print('BT 做种: %s' % seeder.client.name)
                     else:
+                        self.failed_torrents[p] = '文件不完整'
                         print('跳过 BT 种子（文件不完整）: %s' % fn)
                 except Exception as e:
+                    self.failed_torrents[p] = str(e)
                     print('BT 种子加载失败 %s: %s' % (fn, e))
+        for p in list(self.torrent_paths):
+            if p not in current:
+                seeder = self.torrent_paths.pop(p)
+                try:
+                    seeder.close()
+                except Exception:
+                    pass
+                with self._lock:
+                    self.seeders = [x for x in self.seeders if x is not seeder]
+
+    def ensure_kad(self):
+        if not self.use_kad or self.kad or not self.ed_server:
+            return
+        try:
+            self.kad = EdKadNode(self.ed_server.tcp_port, self.kad_port,
+                                  self.verbose)
+            self.kad.bootstrap()
+        except Exception as e:
+            print('KAD 启动失败: %s' % e)
+            self.kad = None
 
     def load_ed2k(self):
         catalog = {}
         self.ed_server = EdShareServer(catalog, self.ed2k_port, None, self.verbose)
-        for p in ed2k_scan_share(self.share_dir, self.verbose):
-            if p.lower().endswith('.torrent'):
+        self.refresh_ed2k()
+
+    def refresh_ed2k(self):
+        if self.ed_server is None:
+            return
+        for p in ed2k_scan_share(self.share_dir, self.verbose,
+                                  self.max_file_size):
+            if p in self.ed2k_paths:
                 continue
-            self.ed_server.add_file(p)
-        if self.use_kad:
-            try:
-                self.kad = EdKadNode(self.ed_server.tcp_port, self.kad_port,
-                                      self.verbose)
-                self.kad.bootstrap()
-                for h, info in self.ed_server.catalog.items():
+            info = self.ed_server.add_file(p)
+            if info is not None:
+                self.ed2k_paths[p] = info
+        self.ensure_kad()
+        if self.kad:
+            for h, info in self.ed_server.catalog.items():
+                if h in self.published_hashes:
+                    continue
+                try:
                     self.kad.publish_source(h.hex(), info['name'], info['size'])
-            except Exception as e:
-                print('KAD 启动失败: %s' % e)
-        print('eD2K 共享 %d 个文件，TCP %d' % (
-            len(self.ed_server.catalog), self.ed_server.tcp_port))
+                    self.published_hashes.add(h)
+                except Exception:
+                    pass
+        if not self._ed2k_reported or self.verbose:
+            print('eD2K 共享 %d 个文件，TCP %d' % (
+                len(self.ed_server.catalog), self.ed_server.tcp_port))
+        self._ed2k_reported = True
 
     def republish_ed2k(self):
         if not self.kad or not self.ed_server:
@@ -3340,34 +3426,102 @@ class ShareServer:
         for h, info in self.ed_server.catalog.items():
             try:
                 self.kad.publish_source(h.hex(), info['name'], info['size'])
+                self.published_hashes.add(h)
             except Exception:
                 pass
 
     def serve(self):
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                signal.signal(sig, self._handle_signal)
+            except (ValueError, OSError):
+                pass
         self.load_torrents()
         self.load_ed2k()
-        last = time.time()
+        last_announce = time.time()
+        last_scan = time.time()
         try:
             while not self._stop:
-                time.sleep(10)
+                for _ in range(min(10, self.rescan_interval)):
+                    if self._stop:
+                        break
+                    time.sleep(1)
                 now = time.time()
-                if now - last >= 1800:
-                    for s in self.seeders:
+                if now - last_scan >= self.rescan_interval:
+                    self.refresh_torrents()
+                    self.refresh_ed2k()
+                    last_scan = now
+                if now - last_announce >= self.reannounce_interval:
+                    with self._lock:
+                        seeders = list(self.seeders)
+                    for s in seeders:
                         s.reannounce()
                     self.republish_ed2k()
-                    last = now
+                    last_announce = now
         except KeyboardInterrupt:
             pass
         self.close()
 
     def close(self):
         self._stop = True
-        for s in self.seeders:
+        with self._lock:
+            seeders = list(self.seeders)
+        for s in seeders:
             s.close()
         if self.ed_server:
             self.ed_server.close()
         if self.kad:
             self.kad.close()
+
+
+def _read_torrent_meta(path):
+    try:
+        with open(path, 'rb') as rf:
+            meta, _ = bdecode(rf.read())
+        if isinstance(meta, dict) and isinstance(meta.get(b'info'), dict):
+            return meta
+    except Exception:
+        return None
+    return None
+
+
+def _torrent_files(meta):
+    info = meta[b'info']
+    name = info.get(b'name', b'download').decode('utf-8', 'replace')
+    if b'files' in info:
+        out = []
+        for f in info[b'files']:
+            parts = [x.decode('utf-8', 'replace') for x in f[b'path']]
+            out.append((os.path.join(name, *parts), int(f[b'length'])))
+        return out
+    return [(name, int(info[b'length']))]
+
+
+def torrent_missing(meta, share_dir):
+    missing = []
+    for rel, want in _torrent_files(meta):
+        p = os.path.join(share_dir, rel)
+        if not os.path.isfile(p) or os.path.getsize(p) != want:
+            missing.append((rel, want))
+    return missing
+
+
+def scan_share_summary(root):
+    torrents = []
+    files = []
+    for p, rel, size in collect_files(root):
+        if p.lower().endswith('.torrent'):
+            meta = _read_torrent_meta(p)
+            if meta is None:
+                torrents.append({'path': p, 'rel': rel, 'valid': False,
+                                 'missing': ['种子解析失败'], 'meta': None})
+                continue
+            missing = torrent_missing(meta, root)
+            torrents.append({'path': p, 'rel': rel, 'valid': True,
+                             'missing': missing, 'meta': meta})
+        else:
+            files.append({'path': p, 'rel': rel, 'size': size})
+    return torrents, files
 
 
 def cmd_list(args):
@@ -3377,11 +3531,46 @@ def cmd_list(args):
         return 1
     for p, rel, size in collect_files(root):
         if p.lower().endswith('.torrent'):
+            meta = _read_torrent_meta(p)
+            if meta is not None:
+                print('%s	%s' % (magnet_link(meta), rel))
+            else:
+                print('(种子无法解析)	%s' % rel)
             continue
         try:
             print('%s	%s' % (ed2k_link(p), rel))
         except Exception:
             print(rel)
+    return 0
+
+
+def cmd_version(args):
+    print(VERSION)
+    return 0
+
+
+def cmd_status(args):
+    root = args.dir
+    if not os.path.isdir(root):
+        print('目录不存在: %s' % root)
+        return 1
+    torrents, files = scan_share_summary(root)
+    valid = [x for x in torrents if x['valid']]
+    complete = [x for x in valid if not x['missing']]
+    bad = [x for x in torrents if not x['valid']]
+    total_size = sum(x['size'] for x in files)
+    print('共享目录: %s' % root)
+    print('BT 种子: %d 个（完整 %d，不完整 %d，解析失败 %d）' % (
+        len(torrents), len(complete), len(valid) - len(complete), len(bad)))
+    for item in torrents:
+        if item['valid']:
+            status = '完整' if not item['missing'] else '缺失 %d 项' % len(item['missing'])
+            print('  [%s] %s' % (status, item['rel']))
+            for rel, want in item['missing']:
+                print('    - %s (%d 字节)' % (rel, want))
+        else:
+            print('  [解析失败] %s' % item['rel'])
+    print('eD2K 文件: %d 个，合计 %d 字节' % (len(files), total_size))
     return 0
 
 
@@ -3401,13 +3590,22 @@ def cmd_gen_ed2k(args):
     return 0
 
 
+def _env_int(name, default):
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
 def cmd_serve(args):
     server = ShareServer(args.dir, bt_port=args.bt_port,
                          ed2k_port=args.ed2k_port, kad_port=args.kad_port,
                          use_dht=not args.no_dht, use_kad=not args.no_kad,
                          announce=args.announce, iface=args.bind_iface,
                          stun_server=args.stun_server, punch=not args.no_punch,
-                         verbose=args.verbose)
+                         verbose=args.verbose,
+                         rescan_interval=args.rescan_interval,
+                         reannounce_interval=args.reannounce_interval)
     server.serve()
     return 0
 
@@ -3415,6 +3613,9 @@ def cmd_serve(args):
 def main():
     ap = argparse.ArgumentParser(description='BT/eD2K/KAD 长期共享做种服务')
     sub = ap.add_subparsers(dest='command', required=True)
+
+    v = sub.add_parser('version', help='输出版本号')
+    v.set_defaults(func=cmd_version)
 
     p = sub.add_parser('serve', help='启动长期做种服务')
     p.add_argument('--dir', default=os.environ.get('SHARE_DIR', DEFAULT_SHARE_DIR),
@@ -3443,6 +3644,12 @@ def main():
     p.add_argument('--no-punch', action='store_true',
                    default=os.environ.get('NO_PUNCH', '') in ('1', 'yes', 'true'),
                    help='禁用 UDP 打洞探针')
+    p.add_argument('--rescan-interval', type=int,
+                   default=_env_int('RESCAN_INTERVAL', 300),
+                   help='运行中重新扫描共享目录的间隔秒数，默认 300')
+    p.add_argument('--reannounce-interval', type=int,
+                   default=_env_int('REANNOUNCE_INTERVAL', 1800),
+                   help='重通告 tracker/DHT/KAD 的间隔秒数，默认 1800')
     p.add_argument('-v', '--verbose', action='store_true')
     p.set_defaults(func=cmd_serve)
 
@@ -3457,10 +3664,15 @@ def main():
     e.add_argument('source', help='本地文件')
     e.set_defaults(func=cmd_gen_ed2k)
 
-    l = sub.add_parser('list', help='列出共享文件和电驴链接')
+    l = sub.add_parser('list', help='列出共享文件、磁力链接和电驴链接')
     l.add_argument('--dir', default=os.environ.get('SHARE_DIR', DEFAULT_SHARE_DIR),
                    help='共享目录')
     l.set_defaults(func=cmd_list)
+
+    s = sub.add_parser('status', help='汇总 BT 种子完整性和 eD2K 文件数量')
+    s.add_argument('--dir', default=os.environ.get('SHARE_DIR', DEFAULT_SHARE_DIR),
+                   help='共享目录')
+    s.set_defaults(func=cmd_status)
 
     args = ap.parse_args()
     return args.func(args)

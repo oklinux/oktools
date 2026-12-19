@@ -1,4 +1,4 @@
-.TH OKSHARESERVER 1 "2026-12-19" "okshareserver 0.1.0" "User Commands"
+.TH OKSHARESERVER 1 "2026-12-19" "okshareserver 0.1.1" "User Commands"
 .SH NAME
 okshareserver \- BT/eD2K/KAD long-term seeding service
 .SH SYNOPSIS
@@ -21,7 +21,10 @@ Commands:
 生成电驴 ed2k:// 链接。
 .TP
 .B list
-列出共享目录中的文件和电驴链接。
+列出共享目录中的磁力链接和电驴链接。
+.TP
+.B status
+汇总 BT 种子完整性、缺失文件和 eD2K 文件数量。
 .SH FILES
 .TP
 .I /etc/okshareserver.conf
