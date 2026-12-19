@@ -2958,7 +2958,8 @@ def is_torrent(target):
 
 
 def run_bt(source, out_dir='.', threads=6, insecure=False, limit_pieces=0,
-           peers_extra=None, use_dht=True, seed_secs=0):
+           peers_extra=None, use_dht=True, seed_secs=0,
+           iface=None, stun_server=None, punch=True):
     try:
         sys.stdout.reconfigure(line_buffering=True)
     except Exception:
@@ -2982,7 +2983,8 @@ def run_bt(source, out_dir='.', threads=6, insecure=False, limit_pieces=0,
     client = BTClient(data, out_dir=out_dir, threads=threads,
                       insecure=insecure, limit_pieces=limit_pieces or None,
                       peers_extra=peers_extra, use_dht=use_dht,
-                      seed_secs=seed_secs)
+                      seed_secs=seed_secs, iface=iface,
+                      stun_server=stun_server, punch=punch)
     client.download()
     return 0
 
@@ -3092,6 +3094,128 @@ DHT_BOOTSTRAP = [('router.bittorrent.com', 6881),
                  ('dht.transmissionbt.com', 6881),
                  ('router.utorrent.com', 6881)]
 
+STUN_SERVERS = [('stun.stunprotocol.org', 3478),
+                ('stun.l.google.com', 19302),
+                ('stun.miwifi.com', 3478)]
+
+
+def _stun_parse_addr(data):
+    """解析 STUN 0x0001 应答里的 MAPPED/XOR-MAPPED-ADDRESS。"""
+    if len(data) < 20 or data[0] != 0x01 or data[1] != 0x01:
+        return None
+    alen = struct.unpack('>H', data[2:4])[0]
+    off = 20
+    end = min(20 + alen, len(data))
+    while off + 4 <= end:
+        t, l = struct.unpack('>HH', data[off:off + 4])
+        val = data[off + 4:off + 4 + l]
+        if l >= 8 and t in (0x0001, 0x0020):
+            port = struct.unpack('>H', val[2:4])[0]
+            if t == 0x0020:
+                port ^= 0x2112
+                ip = struct.unpack('>I', val[4:8])[0] ^ 0x2112A442
+                return socket.inet_ntoa(struct.pack('>I', ip)), port
+            return socket.inet_ntoa(val[4:8]), port
+        off += 4 + ((l + 3) & ~3)
+    return None
+
+
+class UdpTransport(object):
+    """BT/DHT/UDP tracker 复用的 UDP 端点：参考 okrp 的 STUN 发现、
+    出口网卡绑定和打洞探针，保持纯标准库单文件。"""
+
+    def __init__(self, family=4, port=0, iface=None, verbose=False):
+        self.family = family
+        self.verbose = verbose
+        af = socket.AF_INET6 if family == 6 else socket.AF_INET
+        anyaddr = '::' if family == 6 else '0.0.0.0'
+        self.sock = socket.socket(af, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        iface_name = iface or os.environ.get('OKWEBVIEW_BIND_IFACE')
+        if iface_name and hasattr(socket, 'SO_BINDTODEVICE'):
+            try:
+                self.sock.setsockopt(socket.SOL_SOCKET,
+                                     socket.SO_BINDTODEVICE,
+                                     iface_name.encode())
+            except OSError as e:
+                if self.verbose:
+                    print('  绑定网卡 %s 失败: %s' % (iface_name, e))
+        try:
+            self.sock.bind((anyaddr, port))
+        except OSError:
+            self.sock.bind((anyaddr, 0))
+        self.port = self.sock.getsockname()[1]
+        self.mapped_ip = None
+        self.mapped_port = None
+        self.raw_listeners = []
+        self._seq = 0
+
+    def stun(self, servers, timeout=3):
+        servers = servers or STUN_SERVERS
+        if isinstance(servers, str):
+            servers = [x.strip() for x in servers.split(',') if x.strip()]
+        for item in servers:
+            if isinstance(item, str):
+                host, _, port = item.rpartition(':')
+                port = int(port or 3478)
+            else:
+                host, port = item
+            try:
+                addr = socket.getaddrinfo(host, port, self.sock.family,
+                                          socket.SOCK_DGRAM)[0][4]
+                tid = os.urandom(12)
+                req = struct.pack('>HHI12s', 0x0001, 0, 0x2112A442, tid)
+                self.sock.sendto(req, addr)
+                self.sock.settimeout(timeout)
+                data, _ = self.sock.recvfrom(2048)
+                mapped = _stun_parse_addr(data)
+                if mapped:
+                    self.mapped_ip, self.mapped_port = mapped
+                    if self.verbose:
+                        print('  STUN 映射: %s:%d' % mapped)
+                    return mapped
+            except Exception:
+                continue
+        return None
+
+    def add_raw_listener(self, fn):
+        self.raw_listeners.append(fn)
+
+        def remove():
+            try:
+                self.raw_listeners.remove(fn)
+            except ValueError:
+                pass
+        return remove
+
+    def raw_in(self, addr, data):
+        for fn in list(self.raw_listeners):
+            try:
+                if fn(addr, data):
+                    return
+            except Exception:
+                continue
+
+    def punch(self, addr, count=3, gap=0.08):
+        if not addr or not addr[1]:
+            return
+        if ':' in addr[0] and self.family != 6:
+            return
+        self._seq += 1
+        pkt = b'OKRP' + bytes([1]) + struct.pack('>II', self._seq, 0)
+        for _ in range(count):
+            try:
+                self.sock.sendto(pkt, addr)
+            except OSError:
+                return
+            time.sleep(gap)
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
 
 def _xor_dist(a, b):
     return int.from_bytes(bytes(x ^ y for x, y in zip(a, b)), 'big')
@@ -3144,7 +3268,8 @@ def _unpack_peers(raw):
 class DHTNode(object):
     """UDP DHT 节点：bootstrap、find_node、get_peers、announce_peer、被动应答。"""
 
-    def __init__(self, port=6881, bt_port=None, verbose=False, family=4):
+    def __init__(self, port=6881, bt_port=None, verbose=False, family=4,
+                 transport=None):
         self.family = family
         self.id = os.urandom(20)
         self.bt_port = bt_port or port
@@ -3158,15 +3283,22 @@ class DHTNode(object):
         self._tid = 0
         self._seq = 0
         self.closed = False
-        af = socket.AF_INET6 if family == 6 else socket.AF_INET
-        anyaddr = '::' if family == 6 else '0.0.0.0'
-        self.sock = socket.socket(af, socket.SOCK_DGRAM)
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            self.sock.bind((anyaddr, port))
-        except OSError:
-            self.sock.bind((anyaddr, 0))
-        self.port = self.sock.getsockname()[1]
+        self._owns_sock = transport is None
+        self.transport = transport
+        if transport is not None:
+            self.sock = transport.sock
+            self.port = transport.port
+            self.family = transport.family
+        else:
+            af = socket.AF_INET6 if family == 6 else socket.AF_INET
+            anyaddr = '::' if family == 6 else '0.0.0.0'
+            self.sock = socket.socket(af, socket.SOCK_DGRAM)
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                self.sock.bind((anyaddr, port))
+            except OSError:
+                self.sock.bind((anyaddr, 0))
+            self.port = self.sock.getsockname()[1]
         self.sock.settimeout(0.3)
         self._thread = threading.Thread(target=self._loop)
         self._thread.daemon = True
@@ -3215,6 +3347,8 @@ class DHTNode(object):
             try:
                 msg, _ = bdecode(data)
             except Exception:
+                if self.transport:
+                    self.transport.raw_in(addr, data)
                 continue
             if not isinstance(msg, dict):
                 continue
@@ -3408,6 +3542,8 @@ class DHTNode(object):
 
     def close(self):
         self.closed = True
+        if not self._owns_sock:
+            return
         try:
             self.sock.close()
         except OSError:
@@ -3504,7 +3640,8 @@ class BTClient(object):
 
     def __init__(self, source, out_dir='.', threads=6, timeout=30,
                  limit_pieces=None, insecure=False, verbose=True, port=None,
-                 peers_extra=None, resume=True, use_dht=True, seed_secs=0):
+                 peers_extra=None, resume=True, use_dht=True, seed_secs=0,
+                 iface=None, stun_server=None, punch=True):
         self.out_dir = out_dir
         self.threads = max(1, int(threads))
         self.timeout = timeout
@@ -3532,6 +3669,11 @@ class BTClient(object):
         self._stop = False
         self._ctx = ssl._create_unverified_context() if insecure else None
         self.use_dht = use_dht
+        self.iface = iface
+        self.stun_server = stun_server
+        self.punch_enabled = punch
+        self.udp4 = None
+        self.udp6 = None
         self.dht = []
         data = source
         if isinstance(source, str) and os.path.exists(source):
@@ -3731,7 +3873,19 @@ class BTClient(object):
                 pass
 
     # ---------- 扩展协议（BEP 10 / PEX） ----------
+    def _punch_peer(self, peer):
+        if not self.punch_enabled or not peer:
+            return
+        self._init_udp()
+        trans = self.udp6 if ':' in peer[0] else self.udp4
+        if trans:
+            try:
+                trans.punch(peer)
+            except OSError:
+                pass
+
     def _peer_handshake(self, peer, timeout):
+        self._punch_peer(peer)
         sock = socket.create_connection(peer, max(3, min(timeout, 12)))
         try:
             sock.settimeout(timeout)
@@ -3975,14 +4129,42 @@ class BTClient(object):
             af = socket.getaddrinfo(host, port, 0, socket.SOCK_DGRAM)[0][0]
         except OSError:
             af = socket.AF_INET
-        sock = socket.socket(af, socket.SOCK_DGRAM)
+        self._init_udp()
+        owns_sock = True
+        if self.udp4 and af == socket.AF_INET:
+            sock = self.udp4.sock
+            owns_sock = False
+        else:
+            sock = socket.socket(af, socket.SOCK_DGRAM)
         sock.settimeout(min(self.timeout, 6))
+        remove_raw = None
         try:
+            from queue import Queue, Empty
             tid = random.getrandbits(32)
+            raw_q = Queue()
+            if owns_sock is False:
+                def _raw_tracker(addr, data):
+                    if len(data) < 8:
+                        return False
+                    act, rtid = struct.unpack('>II', data[:8])
+                    if rtid == tid and act in (0, 1):
+                        raw_q.put((addr, data))
+                        return True
+                    return False
+                remove_raw = self.udp4.add_raw_listener(_raw_tracker)
+
+            def _recv_raw(timeout):
+                if remove_raw is not None:
+                    try:
+                        return raw_q.get(timeout=timeout)
+                    except Empty:
+                        raise socket.timeout
+                return sock.recvfrom(4096)
+
             for _ in range(2):
                 sock.sendto(struct.pack('>QII', 0x41727101980, 0, tid), (host, port))
                 try:
-                    data, _ = sock.recvfrom(4096)
+                    _, data = _recv_raw(min(self.timeout, 6))
                     break
                 except socket.timeout:
                     continue
@@ -3999,7 +4181,7 @@ class BTClient(object):
             sock.sendto(req, (host, port))
             deadline = time.time() + self.timeout
             while True:
-                data, _ = sock.recvfrom(8192)
+                _, data = _recv_raw(min(self.timeout, 6))
                 act, rtid, interval, leech, seed = struct.unpack('>IIIII', data[:20])
                 if act == 1 and rtid == tid:
                     break
@@ -4014,7 +4196,10 @@ class BTClient(object):
                     out.append((ip, prt))
             return out
         finally:
-            sock.close()
+            if remove_raw:
+                remove_raw()
+            if owns_sock:
+                sock.close()
 
     # ---------- WebSocket tracker ----------
     @staticmethod
@@ -4303,12 +4488,31 @@ class BTClient(object):
         return data
 
     # ---------- DHT ----------
+    def _init_udp(self):
+        if self.udp4 is not None:
+            return
+        try:
+            self.udp4 = UdpTransport(4, self.port, self.iface, self.verbose)
+            self.udp4.stun(self.stun_server)
+        except Exception:
+            self.udp4 = None
+        try:
+            self.udp6 = UdpTransport(6, 0, self.iface, self.verbose)
+            if self.udp4 and self.udp4.mapped_ip:
+                self.udp6.mapped_ip, self.udp6.mapped_port = (
+                    self.udp4.mapped_ip, self.udp4.mapped_port)
+        except Exception:
+            self.udp6 = None
+
     def _start_dht(self):
+        self._init_udp()
         if not isinstance(self.dht, list):
             self.dht = []
             for fam in (4, 6):
+                transport = self.udp4 if fam == 4 else self.udp6
                 try:
-                    self.dht.append(DHTNode(bt_port=self.port, verbose=False, family=fam))
+                    self.dht.append(DHTNode(bt_port=self.port, verbose=False,
+                                            family=fam, transport=transport))
                 except Exception:
                     pass
         return self.dht
@@ -4543,6 +4747,15 @@ class BTClient(object):
             pass
         if self.lsd:
             self.lsd.close()
+        for node in self.dht:
+            try:
+                node.close()
+            except Exception:
+                pass
+        if self.udp4:
+            self.udp4.close()
+        if self.udp6:
+            self.udp6.close()
         return self.out_dir
 
 
@@ -4582,6 +4795,10 @@ def main():
                     help='禁用 DHT（默认开启，用 UDP 6881 附近的端口）')
     ap.add_argument('--bt-seed', type=int, default=0,
                     help='下载完成后继续做种 N 秒')
+    ap.add_argument('--bind-iface', help='BT/UDP 穿透层绑定指定出口网卡')
+    ap.add_argument('--stun-server', help='自定义 STUN 服务器 host:port，可逗号分隔')
+    ap.add_argument('--no-punch', action='store_true',
+                    help='禁用连接 peer 前的 UDP 打洞探针')
     ap.add_argument('--ed2k-servers', help='逗号分隔的 ed2k 服务器 ip:port，优先使用')
     ap.add_argument('--ed2k-peer', help='手动指定 ed2k peer，ip:port[,ip:port]')
     ap.add_argument('--no-kad', action='store_true', help='禁用 eMule KAD UDP 发现')
@@ -4618,7 +4835,9 @@ def main():
                 return run_bt(args.download, args.output or '.', args.threads,
                               args.insecure, args.bt_pieces,
                               parse_peers(args.bt_peer), not args.no_dht,
-                              args.bt_seed)
+                              args.bt_seed, iface=args.bind_iface,
+                              stun_server=args.stun_server,
+                              punch=not args.no_punch)
             auth = tuple(args.auth.split(':', 1)) if args.auth else None
             Downloader(args.download, args.output, threads=args.threads,
                        insecure=args.insecure, auth=auth,

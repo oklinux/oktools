@@ -51,6 +51,14 @@ KAD 是 Kad2 UDP，不是 BT DHT：引导包是 `0xE4/0x01`，引导应答是 `0
 
 共享侧先把本地文件算成 eD2K 哈希，目录表必须保存 16 字节哈希键，不能保存十六进制字符串，否则 TCP 块请求按字节哈希查不到。最小回传服务只应答 HELLO、文件名、文件位图、hashset、槽位确认和 REQUESTPARTS/SENDINGPART；没有积分、排队优先级、上传限速、AICH 和 Kad 混淆加密握手。
 
+# BT/DHT UDP 穿透层
+
+DHT、UDP tracker 可以复用同一个 UDP 端点，避免每个 UDP 会话各开一套临时 socket 导致 NAT 映射不一致。共享 socket 必须标记所有权：DHTNode 复用 transport 时不能在 close() 里关闭 transport，否则后续 tracker/peer 探针会断包。
+
+STUN 解析只认标准绑定应答：响应类型 `0x0101`，属性 `0x0001` MAPPED-ADDRESS 或 `0x0020` XOR-MAPPED-ADDRESS；XOR 端口异或 `0x2112`，IPv4 地址异或 `0x2112A442`。属性头是 type(2)+length(2)，解包必须用 `>HH`，不能把 4 字节头当一个 H 解。
+
+连接 TCP peer 前可向 peer 的 BT 端口连发几帧 UDP 探针，先在内网 NAT/防火墙上创建出站映射；探针不是 okrp 私有链路协议，也不会等待对端响应。穿透失败仍回退 TCP 连接。当前没有实现 μTP/UDP peer 数据流，不能把 STUN 探测或探针理解成已经完成 UDP 数据传输；真实公网对称 NAT 打穿结果必须在现场网络条件下复测，不能在代码里宣称已打穿。
+
 # 提交与部署
 
 提交链：`287edc2`（新增）→ `4159662` / `49ca905`（多后端整合与自动选择）→ `80cafd9`（分段下载）→ `bcd2497`（IPv6）。
