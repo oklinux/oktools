@@ -1,0 +1,34 @@
+.TH OKSHARESERVER 1 "2026-12-19" "okshareserver 0.1.0" "User Commands"
+.SH NAME
+okshareserver \- BT/eD2K/KAD long-term seeding service
+.SH SYNOPSIS
+.B okshareserver
+.RI [ command ]
+.RI [ options ]
+.SH DESCRIPTION
+okshareserver 从 okwebview 的共享与下载模块拆出，纯 Python 标准库实现。
+默认扫描 /Home/upload，长时间做种已有 BT 种子，并通过 eD2K TCP 与 eMule KAD 共享文件。
+.PP
+Commands:
+.TP
+.B serve
+启动长期做种服务。
+.TP
+.B gen-torrent
+为本地文件或目录生成 .torrent。
+.TP
+.B gen-ed2k
+生成电驴 ed2k:// 链接。
+.TP
+.B list
+列出共享目录中的文件和电驴链接。
+.SH FILES
+.TP
+.I /etc/okshareserver.conf
+服务端口、共享目录和协议开关配置。
+.TP
+.I /Home/upload
+默认共享文件存放目录。
+.SH SEE ALSO
+.BR systemctl (8),
+.BR update-rc.d (8)

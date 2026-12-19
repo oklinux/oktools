@@ -1,0 +1,3470 @@
+#!/usr/bin/env python3
+# okshareserver: BT/DHT/eD2K/KAD 长期共享做种服务。
+#
+# 纯 Python 标准库，代码从 okwebview 的下载与共享模块拆出，去掉网页后端。
+# 默认共享目录 /Home/upload；支持生成 BT 种子和电驴链接。
+
+import argparse
+import base64
+import hashlib
+import os
+import random
+import re
+import shutil
+import socket
+import ssl
+import struct
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+import zlib
+
+# ---------------- ED2K / eMule ----------------
+ED2K_TSIZE = 9728000
+ED2K_BSIZE = 18432
+ED2K_SERVERLIST = 'http://upd.emule-security.org/server.met'
+ED2K_STAG = 0x15
+
+
+def _md4(msg):
+    """纯 Python MD4（RFC1320）。"""
+    def rotl(x, n):
+        x &= 0xffffffff
+        return ((x << n) | (x >> (32 - n))) & 0xffffffff
+    h0, h1, h2, h3 = 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476
+    ml = len(msg) * 8
+    msg = msg + b'\x80'
+    msg += b'\x00' * ((56 - len(msg) % 64) % 64)
+    msg += struct.pack('<Q', ml)
+    for off in range(0, len(msg), 64):
+        x = struct.unpack('<16I', msg[off:off + 64])
+        a, b, c, d = h0, h1, h2, h3
+        for i in range(16):
+            k = i; s = (3, 7, 11, 19)[i % 4]
+            if i % 4 == 0:
+                a = rotl(a + ((b & c) | (~b & d)) + x[k], s)
+            elif i % 4 == 1:
+                d = rotl(d + ((a & b) | (~a & c)) + x[k], s)
+            elif i % 4 == 2:
+                c = rotl(c + ((d & a) | (~d & b)) + x[k], s)
+            else:
+                b = rotl(b + ((c & d) | (~c & a)) + x[k], s)
+        for i in range(16):
+            k = (i % 4) * 4 + i // 4; s = (3, 5, 9, 13)[i % 4]
+            if i % 4 == 0:
+                a = rotl(a + ((b & c) | (b & d) | (c & d)) + x[k] + 0x5a827999, s)
+            elif i % 4 == 1:
+                d = rotl(d + ((a & b) | (a & c) | (b & c)) + x[k] + 0x5a827999, s)
+            elif i % 4 == 2:
+                c = rotl(c + ((d & a) | (d & b) | (a & b)) + x[k] + 0x5a827999, s)
+            else:
+                b = rotl(b + ((c & d) | (c & a) | (d & a)) + x[k] + 0x5a827999, s)
+        order = (0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15)
+        for i in range(16):
+            k = order[i]; s = (3, 9, 11, 15)[i % 4]
+            if i % 4 == 0:
+                a = rotl(a + (b ^ c ^ d) + x[k] + 0x6ed9eba1, s)
+            elif i % 4 == 1:
+                d = rotl(d + (a ^ b ^ c) + x[k] + 0x6ed9eba1, s)
+            elif i % 4 == 2:
+                c = rotl(c + (d ^ a ^ b) + x[k] + 0x6ed9eba1, s)
+            else:
+                b = rotl(b + (c ^ d ^ a) + x[k] + 0x6ed9eba1, s)
+        h0 = (h0 + a) & 0xffffffff
+        h1 = (h1 + b) & 0xffffffff
+        h2 = (h2 + c) & 0xffffffff
+        h3 = (h3 + d) & 0xffffffff
+    return struct.pack('<4I', h0, h1, h2, h3)
+
+
+def ed2k_hash_parts(parts):
+    if len(parts) == 1:
+        return parts[0].hex().upper()
+    return _md4(b''.join(parts)).hex().upper()
+
+
+def ed2k_hash_file(path):
+    """返回 (ed2k 哈希, 大小, 分片哈希列表)"""
+    size = os.path.getsize(path)
+    parts = []
+    with open(path, 'rb') as f:
+        while True:
+            b = f.read(ED2K_TSIZE)
+            if not b:
+                break
+            parts.append(_md4(b))
+    if size and size % ED2K_TSIZE == 0:
+        parts.append(_md4(b''))
+    return ed2k_hash_parts(parts), size, parts
+
+
+ED2K_RE = re.compile(r'ed2k://\|file\|([^|]+)\|(\d+)\|([0-9a-fA-F]{32})\|', re.I)
+
+
+def is_ed2k(target):
+    return target.lower().startswith('ed2k://')
+
+
+def ed2k_parse(link):
+    m = ED2K_RE.search(link)
+    if not m:
+        raise ValueError('不是合法的 ed2k 链接: %s' % link)
+    return m.group(1), int(m.group(2)), m.group(3).upper()
+
+
+def _ed_tag_str(tid, val):
+    return b'\x02' + struct.pack('<H', 1) + bytes([tid]) + \
+        struct.pack('<H', len(val)) + val
+
+
+def _ed_tag_int(tid, val):
+    return b'\x03' + struct.pack('<H', 1) + bytes([tid]) + struct.pack('<I', val)
+
+
+def _ed_pkt(op, pl):
+    return b'\xe3' + struct.pack('<I', len(pl) + 1) + bytes([op]) + pl
+
+
+def _ed_hello():
+    tags = (_ed_tag_str(0x01, b'okshareserver') + _ed_tag_int(0x11, 0x3c) +
+            _ed_tag_int(0xf9, 0))
+    return _ed_pkt(0x01, b'\x10' + os.urandom(16) + struct.pack('<I', 0x00ABCDEF) +
+                   struct.pack('<H', 4662) + struct.pack('<I', 3) + tags +
+                   struct.pack('<I', 0) + struct.pack('<H', 0))
+
+
+def _ed_muleinfo():
+    tags = (_ed_tag_int(0x20, 0) + _ed_tag_int(0x22, 4) +
+            _ed_tag_int(0x21, 4662) + _ed_tag_int(0x23, 3) +
+            _ed_tag_int(0x24, 1) + _ed_tag_int(0x25, 2) +
+            _ed_tag_int(0x27, 3 | 128))
+    rest = b'\x01\x01\x01' + struct.pack('<I', 7) + tags
+    return b'\xc5' + struct.pack('<I', len(rest)) + rest
+
+
+class _EdSocket:
+    def __init__(self, sock):
+        self.s = sock
+        self.buf = b''
+
+    def send(self, data):
+        self.s.sendall(data)
+
+    def recv_pkt(self, timeout):
+        self.s.settimeout(timeout)
+        while True:
+            while len(self.buf) >= 6:
+                ln = struct.unpack('<I', self.buf[1:5])[0]
+                if ln < 1 or ln > 0x1000000:
+                    raise ValueError('bad ed2k frame')
+                if len(self.buf) < 5 + ln:
+                    break
+                proto = self.buf[0]
+                op = self.buf[5]
+                pl = self.buf[6:5 + ln]
+                self.buf = self.buf[5 + ln:]
+                return proto, op, pl
+            d = self.s.recv(65536)
+            if not d:
+                raise EOFError
+            self.buf += d
+
+
+def ed2k_load_servers(verbose=False):
+    """取 server.met，解析服务器列表 (ip, port)。"""
+    try:
+        req = urllib.request.Request(ED2K_SERVERLIST, headers={'User-Agent': 'okshareserver'})
+        data = urllib.request.urlopen(req, timeout=15).read()
+    except Exception as e:
+        if verbose:
+            print('  server.met 拉取失败: %s' % e)
+        return []
+    if len(data) < 5:
+        return []
+    n = struct.unpack('<I', data[1:5])[0]
+    p = 5
+    out = []
+    for _ in range(min(n, 400)):
+        if p + 10 > len(data):
+            break
+        ip = socket.inet_ntoa(data[p:p + 4])
+        port = struct.unpack('<H', data[p + 4:p + 6])[0]
+        tc = struct.unpack('<I', data[p + 6:p + 10])[0]
+        p += 10
+        q = p
+        try:
+            for _ in range(tc):
+                t = data[q]; q += 1
+                if t == 0x02:
+                    nl = struct.unpack('<H', data[q:q + 2])[0]; q += 2 + nl
+                    vl = struct.unpack('<H', data[q:q + 2])[0]; q += 2 + vl
+                elif t == 0x03:
+                    nl = struct.unpack('<H', data[q:q + 2])[0]; q += 2 + nl + 4
+                else:
+                    raise ValueError('tag %02x' % t)
+        except Exception:
+            break
+        p = q
+        if 0 < port < 65536:
+            out.append((ip, port))
+    return out
+
+
+def ed2k_find_sources(servers, fhash, fsize, want=40, timeout=8, verbose=False):
+    """逐个登录服务器取源，返回 [(ip, port)]"""
+    seen = set()
+    out = []
+    hbytes = bytes.fromhex(fhash)
+    for ip, port in servers[:40]:
+        if len(out) >= want:
+            break
+        try:
+            s = socket.create_connection((ip, port), timeout)
+            s.settimeout(timeout)
+            ed = _EdSocket(s)
+            tags = (_ed_tag_str(0x01, b'okshareserver') + _ed_tag_int(0x11, 0x3c) +
+                    _ed_tag_int(0x20, 0x011d) + _ed_tag_int(0x0f, 4662) +
+                    _ed_tag_int(0xf9, 0) + _ed_tag_int(0xfb, 60 << 10))
+            ed.send(_ed_pkt(0x01, os.urandom(16) + struct.pack('<I', 0x11223344) +
+                            struct.pack('<H', 4662) + struct.pack('<I', 6) + tags))
+            got_id = False
+            for _ in range(12):
+                proto, op, pl = ed.recv_pkt(timeout)
+                if op == 0x40 and proto == 0xe3:
+                    got_id = True
+                    break
+            if not got_id:
+                s.close()
+                continue
+            ed.send(_ed_pkt(0x19, hbytes + struct.pack('<I', fsize)))
+            t0 = time.time()
+            while time.time() - t0 < timeout:
+                proto, op, pl = ed.recv_pkt(max(1, timeout - 1))
+                if proto != 0xe3 or op != 0x42 or len(pl) < 17:
+                    continue
+                if pl[:16] != hbytes:
+                    continue
+                cnt = pl[16]
+                p = 17
+                for _ in range(cnt):
+                    if p + 6 > len(pl):
+                        break
+                    a = socket.inet_ntoa(pl[p:p + 4])
+                    pt = struct.unpack('<H', pl[p + 4:p + 6])[0]
+                    p += 6
+                    if a in ('0.0.0.0',) or pt == 0:
+                        continue
+                    if (a, pt) in seen:
+                        continue
+                    seen.add((a, pt))
+                    out.append((a, pt))
+                break
+            s.close()
+            if verbose:
+                print('  %s:%d 源 %d 个' % (ip, port, len(out)))
+        except Exception as e:
+            if verbose:
+                print('  %s:%d %s' % (ip, port, e))
+            continue
+    return out
+
+
+# ---------------- eMule KAD / Kademlia over UDP ----------------
+KAD_PROTO = 0xE4
+KAD_BOOTSTRAP_REQ = 0x01
+KAD_BOOTSTRAP_RES = 0x09
+KAD_HELLO_REQ = 0x11
+KAD_HELLO_RES = 0x19
+KAD_REQ = 0x21
+KAD_RES = 0x29
+KAD_SEARCH_SOURCE_REQ = 0x34
+KAD_SEARCH_RES = 0x3B
+KAD_PUBLISH_SOURCE_REQ = 0x44
+KAD_PUBLISH_RES = 0x4B
+KAD_PING = 0x60
+KAD_PONG = 0x61
+ED2K_NODES_URL = 'https://upd.emule-security.org/nodes.dat'
+
+KAD_TAG_FILENAME = 0x01
+KAD_TAG_FILESIZE = 0x02
+KAD_TAG_SOURCETYPE = 0xFF
+KAD_TAG_SOURCEPORT = 0xFD
+KAD_TAG_SOURCEUPORT = 0xFC
+KAD_TAG_SOURCEIP = 0xFE
+
+
+def _kad_pkt(op, pl):
+    return bytes([KAD_PROTO, op]) + pl
+
+
+def _kad_tag_int8(tid, val):
+    return b'\x09' + struct.pack('<H', 1) + bytes([tid]) + bytes([val & 0xff])
+
+
+def _kad_tag_int16(tid, val):
+    return b'\x08' + struct.pack('<H', 1) + bytes([tid]) + struct.pack('<H', val & 0xffff)
+
+
+def _kad_tag_int32(tid, val):
+    return b'\x03' + struct.pack('<H', 1) + bytes([tid]) + struct.pack('<I', val & 0xffffffff)
+
+
+def _kad_tag_str(tid, val):
+    if isinstance(val, str):
+        val = val.encode('utf-8', 'replace')
+    return b'\x02' + struct.pack('<H', 1) + bytes([tid]) + struct.pack('<H', len(val)) + val
+
+
+def _kad_read_tags(pl, p):
+    tags = []
+    while p < len(pl):
+        if p + 4 > len(pl):
+            break
+        typ = pl[p]
+        p += 1
+        nl = struct.unpack('<H', pl[p:p + 2])[0]
+        p += 2
+        if nl != 1 or p >= len(pl):
+            break
+        tid = pl[p]
+        p += 1
+        if typ == 0x02:
+            if p + 2 > len(pl):
+                break
+            vl = struct.unpack('<H', pl[p:p + 2])[0]
+            p += 2
+            val = pl[p:p + vl]
+            p += vl
+        elif typ == 0x03:
+            if p + 4 > len(pl):
+                break
+            val = struct.unpack('<I', pl[p:p + 4])[0]
+            p += 4
+        elif typ == 0x08:
+            if p + 2 > len(pl):
+                break
+            val = struct.unpack('<H', pl[p:p + 2])[0]
+            p += 2
+        elif typ == 0x09:
+            val = pl[p]
+            p += 1
+        elif typ == 0x07:
+            if p + 2 > len(pl):
+                break
+            vl = struct.unpack('<H', pl[p:p + 2])[0]
+            p += 2
+            val = pl[p:p + vl]
+            p += vl
+        else:
+            break
+        tags.append((tid, val))
+    return tags, p
+
+
+def ed2k_load_kad_nodes(data=None, url=None, timeout=10):
+    """解析 nodes.dat v0/v1/v2/v3，返回 (nid, ip, udp, tcp, version)。"""
+    if data is None:
+        try:
+            req = urllib.request.Request(url or ED2K_NODES_URL,
+                                        headers={'User-Agent': 'okshareserver'})
+            data = urllib.request.urlopen(req, timeout=timeout).read()
+        except Exception:
+            return []
+    out = []
+    if len(data) < 4:
+        return out
+    p = 0
+    version = 0
+    if data[:4] == b'\x00\x00\x00\x00':
+        version = struct.unpack('<I', data[4:8])[0]
+        p = 8
+        if version == 3:
+            p = 12
+        if p + 4 > len(data):
+            return out
+        count = struct.unpack('<I', data[p:p + 4])[0]
+        p += 4
+    else:
+        count = struct.unpack('<I', data[0:4])[0]
+        p = 4
+    wide = version == 2
+    for _ in range(min(count, 1000)):
+        if p + 25 > len(data):
+            break
+        nid = data[p:p + 16]
+        ipraw = data[p + 16:p + 20]
+        udp, tcp, ver = struct.unpack('<HHB', data[p + 20:p + 25])
+        p += 25
+        if wide:
+            p += 9
+        try:
+            ip = socket.inet_ntoa(ipraw[::-1])
+        except OSError:
+            continue
+        if udp and ip not in ('0.0.0.0', '255.255.255.255'):
+            out.append((nid, ip, udp, tcp, ver))
+    return out
+
+
+class EdKadNode:
+    """最小 eMule Kad2 UDP 节点：bootstrap、源查找、源发布。"""
+
+    def __init__(self, tcp_port=4662, udp_port=0, verbose=False, nodes_data=None,
+                 nodes_url=None):
+        self.node_id = os.urandom(16)
+        self.tcp_port = tcp_port
+        self.verbose = verbose
+        self.contacts = {}
+        self.lock = threading.Lock()
+        self.pending = {}
+        self.closed = False
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            self.sock.bind(('0.0.0.0', udp_port or 0))
+        except OSError:
+            self.sock.bind(('0.0.0.0', 0))
+        self.udp_port = self.sock.getsockname()[1]
+        self.sock.settimeout(0.3)
+        for nid, ip, udp, tcp, ver in ed2k_load_kad_nodes(nodes_data, nodes_url):
+            self.add_contact((ip, udp), nid, tcp, ver)
+        self._thread = threading.Thread(target=self._loop)
+        self._thread.daemon = True
+        self._thread.start()
+
+    def add_contact(self, addr, nid, tcp_port=0, version=8):
+        if not nid or len(nid) != 16:
+            return
+        ip, udp = addr
+        if ip in ('0.0.0.0', '255.255.255.255') or not udp:
+            return
+        with self.lock:
+            self.contacts[nid] = [ip, udp, tcp_port or 0, version, time.time()]
+
+    def _send(self, op, pl, addr):
+        try:
+            self.sock.sendto(_kad_pkt(op, pl), addr)
+        except OSError:
+            pass
+
+    def _request(self, req_op, res_op, pl, addr, timeout=4):
+        key = (addr, res_op)
+        ev = threading.Event()
+        with self.lock:
+            self.pending[key] = [ev, None]
+        self._send(req_op, pl, addr)
+        ev.wait(timeout)
+        with self.lock:
+            item = self.pending.pop(key, None)
+        return item[1] if item else None
+
+    def _loop(self):
+        while not self.closed:
+            try:
+                data, addr = self.sock.recvfrom(65536)
+            except socket.timeout:
+                continue
+            except OSError:
+                if self.closed:
+                    return
+                continue
+            if len(data) < 2:
+                continue
+            proto, op = data[0], data[1]
+            if proto == 0xE5:
+                try:
+                    data = zlib.decompress(data[2:])
+                except Exception:
+                    continue
+                if len(data) < 2:
+                    continue
+                proto, op = data[0], data[1]
+            if proto != KAD_PROTO:
+                continue
+            pl = data[2:]
+            with self.lock:
+                item = self.pending.pop((addr, op), None)
+            if item:
+                item[1] = pl
+                item[0].set()
+                continue
+            self._handle_inbound(op, pl, addr)
+
+    def _handle_inbound(self, op, pl, addr):
+        if op == KAD_BOOTSTRAP_RES:
+            self._parse_bootstrap_res(pl, addr)
+        elif op in (KAD_BOOTSTRAP_REQ, KAD_HELLO_REQ):
+            self._send(KAD_BOOTSTRAP_RES if op == KAD_BOOTSTRAP_REQ
+                       else KAD_HELLO_RES,
+                       self.node_id + struct.pack('<H', self.tcp_port) +
+                       b'\x08' + struct.pack('<B', 0), addr)
+        elif op == KAD_PING:
+            self._send(KAD_PONG, b'', addr)
+
+    def _parse_bootstrap_res(self, pl, addr):
+        if len(pl) < 21:
+            return
+        nid = pl[:16]
+        tcp = struct.unpack('<H', pl[16:18])[0]
+        ver = pl[18]
+        self.add_contact(addr, nid, tcp, ver)
+        p = 19
+        count = struct.unpack('<H', pl[p:p + 2])[0]
+        p += 2
+        for _ in range(count):
+            if p + 25 > len(pl):
+                break
+            cnid = pl[p:p + 16]
+            ip = socket.inet_ntoa(pl[p + 16:p + 20])
+            udp, ctcp, cver = struct.unpack('<HHB', pl[p + 20:p + 25])
+            p += 25
+            self.add_contact((ip, udp), cnid, ctcp, cver)
+
+    def closest(self, target, limit=8):
+        with self.lock:
+            items = list(self.contacts.items())
+        items.sort(key=lambda kv: int.from_bytes(
+            bytes(x ^ y for x, y in zip(kv[0], target)), 'big'))
+        return [(nid, v) for nid, v in items[:limit]]
+
+    def bootstrap(self, timeout=8):
+        contacts = self.closest(self.node_id, 20)
+        for _, v in contacts:
+            self._request(KAD_BOOTSTRAP_REQ, KAD_BOOTSTRAP_RES, b'',
+                          (v[0], v[1]), min(2, timeout))
+        if self.verbose:
+            print('  KAD 引导完成，节点 %d 个' % len(self.contacts))
+        return len(self.contacts)
+
+    @staticmethod
+    def _parse_sources(pl, from_addr):
+        out = []
+        if len(pl) < 18:
+            return out
+        count = struct.unpack('<H', pl[16:18])[0]
+        p = 18
+        for _ in range(count):
+            if p + 16 > len(pl):
+                break
+            sid = pl[p:p + 16]
+            p += 16
+            tags, p = _kad_read_tags(pl, p)
+            ip = from_addr[0]
+            tcp = 0
+            for tid, val in tags:
+                if tid == KAD_TAG_SOURCEIP and isinstance(val, bytes) and len(val) >= 4:
+                    try:
+                        ip = socket.inet_ntoa(val[:4])
+                    except OSError:
+                        pass
+                elif tid == KAD_TAG_SOURCEPORT:
+                    tcp = int(val)
+                elif tid == KAD_TAG_SOURCEUPORT and not tcp:
+                    tcp = int(val)
+            if tcp and ip not in ('0.0.0.0', '255.255.255.255'):
+                out.append((ip, tcp))
+        return out
+
+    def search_sources(self, fhash, fsize, timeout=15):
+        target = bytes.fromhex(fhash)
+        found = set()
+        deadline = time.time() + timeout
+        visited = set()
+        for _ in range(3):
+            batch = [(nid, v) for nid, v in self.closest(target, 8)
+                     if (v[0], v[1]) not in visited][:6]
+            if not batch:
+                break
+            for nid, v in batch:
+                visited.add((v[0], v[1]))
+                if time.time() > deadline:
+                    break
+                pl = target + struct.pack('<H', 0) + struct.pack('<Q', fsize)
+                res = self._request(KAD_SEARCH_SOURCE_REQ, KAD_SEARCH_RES, pl,
+                                    (v[0], v[1]),
+                                    min(4, max(1, deadline - time.time())))
+                if res:
+                    for src in self._parse_sources(res, (v[0], v[1])):
+                        found.add(src)
+            if self.verbose and found:
+                print('  KAD 已找到源 %d 个' % len(found))
+        return sorted(found)
+
+    def publish_source(self, fhash, name, size, source_id=None, limit=10):
+        target = bytes.fromhex(fhash)
+        source_id = source_id or self.node_id
+        tags = b''.join((
+            _kad_tag_int8(KAD_TAG_SOURCETYPE, 1),
+            _kad_tag_int16(KAD_TAG_SOURCEPORT, self.tcp_port),
+            _kad_tag_int16(KAD_TAG_SOURCEUPORT, self.udp_port),
+            _kad_tag_int32(KAD_TAG_FILESIZE, size),
+            _kad_tag_str(KAD_TAG_FILENAME, name),
+        ))
+        payload = target + source_id + tags
+        ok = 0
+        for _, v in self.closest(target, limit):
+            res = self._request(KAD_PUBLISH_SOURCE_REQ, KAD_PUBLISH_RES,
+                                payload, (v[0], v[1]), 2)
+            if res is not None:
+                ok += 1
+        if self.verbose:
+            print('  KAD 发布源成功 %d/%d' % (ok, limit))
+        return ok
+
+    def close(self):
+        self.closed = True
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class _EdPeer:
+    def __init__(self, ip, port, fhash, fsize, out, lock, verbose=False):
+        self.ip, self.port = ip, port
+        self.hb = bytes.fromhex(fhash)
+        self.fhash, self.fsize = fhash, fsize
+        self.out, self.lock = out, lock
+        self.v = verbose
+        self.sock = None
+        self.ed = None
+        self.have_parts = None
+        self.bitfield = None
+
+    def connect(self, timeout=8):
+        s = socket.create_connection((self.ip, self.port), timeout)
+        self.sock = s
+        self.ed = _EdSocket(s)
+        self.ed.send(_ed_hello())
+        self.ed.send(_ed_muleinfo())
+        got_hello = False
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            proto, op, pl = self.ed.recv_pkt(max(1, timeout - 1))
+            if proto == 0xe3 and op == 0x4c:
+                got_hello = True
+                break
+            if proto == 0xe3 and op in (0x48, 0x4e):
+                raise ValueError('refused')
+        if not got_hello:
+            raise ValueError('no hello answer')
+        self.ed.send(_ed_pkt(0x58, self.hb))
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            proto, op, pl = self.ed.recv_pkt(max(1, timeout - 1))
+            if proto != 0xe3:
+                continue
+            if op == 0x59:
+                break
+            if op == 0x48:
+                raise ValueError('no such file')
+        else:
+            raise ValueError('no file answer')
+        self.ed.send(_ed_pkt(0x4f, self.hb))
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            proto, op, pl = self.ed.recv_pkt(max(1, timeout - 1))
+            if proto != 0xe3:
+                continue
+            if op == 0x50:
+                try:
+                    cnt = struct.unpack('<H', pl[16:18])[0]
+                    if cnt:
+                        self.bitfield = pl[18:18 + (cnt + 7) // 8]
+                except Exception:
+                    self.bitfield = None
+                break
+            if op == 0x48:
+                raise ValueError('no such file')
+        else:
+            raise ValueError('no file status')
+        if self.fsize > ED2K_TSIZE:
+            self.ed.send(_ed_pkt(0x51, self.hb))
+            t0 = time.time()
+            while time.time() - t0 < timeout:
+                proto, op, pl = self.ed.recv_pkt(max(1, timeout - 1))
+                if proto == 0xe3 and op == 0x52 and len(pl) >= 2:
+                    n = struct.unpack('<H', pl[:2])[0]
+                    hs = []
+                    for i in range(n):
+                        hs.append(pl[2 + i * 16:2 + (i + 1) * 16])
+                    self.have_parts = hs
+                    break
+            if self.have_parts is None:
+                raise ValueError('no hashset')
+        self.ed.send(_ed_pkt(0x54, self.hb))
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            proto, op, pl = self.ed.recv_pkt(max(1, timeout - 1))
+            if proto == 0xe3 and op == 0x55:
+                return True
+            if proto == 0xe3 and op in (0x5c, 0x4e, 0x57):
+                raise ValueError('queued')
+            if proto == 0xc5 and op in (0x60,):
+                if len(pl) >= 2 and struct.unpack('<H', pl[:2])[0] > 0:
+                    raise ValueError('queued')
+        raise ValueError('no slot')
+
+    def has_part(self, pi):
+        if not self.bitfield:
+            return True
+        byte = pi // 8
+        if byte >= len(self.bitfield):
+            return False
+        return bool(self.bitfield[byte] & (1 << (7 - pi % 8)))
+
+    def send_request(self, blocks):
+        for i in range(0, len(blocks), 3):
+            grp = blocks[i:i + 3]
+            st = [b[0] for b in grp] + [0] * (3 - len(grp))
+            en = [b[1] for b in grp] + [0] * (3 - len(grp))
+            self.ed.send(_ed_pkt(0x47, self.hb +
+                                b''.join(struct.pack('<I', x) for x in st) +
+                                b''.join(struct.pack('<I', x) for x in en)))
+
+    def drain(self, seconds):
+        got = {}
+        t0 = time.time()
+        while time.time() - t0 < seconds:
+            try:
+                proto, op, pl = self.ed.recv_pkt(max(0.5, seconds - (time.time() - t0)))
+            except Exception:
+                break
+            if proto != 0xe3:
+                continue
+            if op == 0x46 and len(pl) >= 24:
+                a = struct.unpack('<I', pl[16:20])[0]
+                b = struct.unpack('<I', pl[20:24])[0]
+                if b > a:
+                    got[(a, b)] = pl[24:]
+        return got
+
+    def request_batch(self, blocks, timeout=12):
+        """一次发多个 REQUESTPARTS 包（每包最多 3 块），收齐返回。"""
+        for i in range(0, len(blocks), 3):
+            grp = blocks[i:i + 3]
+            st = [b[0] for b in grp] + [0] * (3 - len(grp))
+            en = [b[1] for b in grp] + [0] * (3 - len(grp))
+            self.ed.send(_ed_pkt(0x47, self.hb +
+                                b''.join(struct.pack('<I', x) for x in st) +
+                                b''.join(struct.pack('<I', x) for x in en)))
+        got = {}
+        total = sum(b - a for a, b in blocks)
+        t0 = time.time()
+        while time.time() - t0 < timeout and sum(b - a for (a, b) in got) < total:
+            proto, op, pl = self.ed.recv_pkt(max(1, timeout - 2))
+            if proto != 0xe3:
+                if proto == 0xc5:
+                    break
+                continue
+            if op == 0x46 and len(pl) >= 24:
+                a = struct.unpack('<I', pl[16:20])[0]
+                b = struct.unpack('<I', pl[20:24])[0]
+                got[(a, b)] = pl[24:]
+        return got
+
+    def request(self, blocks, timeout=12):
+        """blocks: [(start,end)] 最多 3 个；读回数据并写盘"""
+        st = [b[0] for b in blocks] + [0] * (3 - len(blocks))
+        en = [b[1] for b in blocks] + [0] * (3 - len(blocks))
+        req = self.hb + b''.join(struct.pack('<I', x) for x in st) + \
+            b''.join(struct.pack('<I', x) for x in en)
+        self.ed.send(_ed_pkt(0x47, req))
+        got = {}
+        t0 = time.time()
+        while time.time() - t0 < timeout and len(got) < len(blocks):
+            proto, op, pl = self.ed.recv_pkt(max(1, timeout - 1))
+            if proto == 0xc5:
+                return got
+            if proto != 0xe3:
+                continue
+            if op == 0x46 and len(pl) >= 24:
+                a = struct.unpack('<I', pl[16:20])[0]
+                b = struct.unpack('<I', pl[20:24])[0]
+                chunk = pl[24:]
+                got[(a, b)] = chunk
+        return got
+
+
+
+def run_ed2k(link, out=None, threads=4, timeout=10, verbose=False,
+             server_list=None, peers_extra=None, use_kad=True,
+             share_dir=None, tcp_port=4662, kad_port=4672, seed_secs=0):
+    """ed2k:// 下载：服务器/KAD 找源、并发握手筛选 peer，再按块多线程拉取。"""
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except Exception:
+        pass
+    name, size, fhash = ed2k_parse(link)
+    path = os.path.join(out, name) if out and os.path.isdir(out) else (out or name)
+    print('ed2k 文件: %s  %d 字节  %s' % (name, size, fhash))
+    if os.path.exists(path) and os.path.getsize(path) == size:
+        if ed2k_hash_file(path)[0] == fhash:
+            print('已存在且校验通过: %s' % path)
+            return True
+    nparts = max(1, (size + ED2K_TSIZE - 1) // ED2K_TSIZE)
+
+    servers = [] if peers_extra else ed2k_load_servers(verbose)
+    if server_list:
+        servers = list(server_list) + servers
+    print('服务器 %d 个，找源中...' % len(servers))
+    sources = list(peers_extra or []) + ed2k_find_sources(
+        servers, fhash, size, want=max(20, threads * 10),
+        timeout=timeout, verbose=verbose)
+
+    kad = None
+    if use_kad:
+        try:
+            kad = EdKadNode(tcp_port, kad_port, verbose)
+            kad.bootstrap()
+            kad_sources = kad.search_sources(fhash, size, timeout=max(8, timeout))
+            if kad_sources:
+                print('KAD 找到源 %d 个' % len(kad_sources))
+                sources.extend(kad_sources)
+        except Exception as e:
+            if verbose:
+                print('  KAD 查找失败: %s' % e)
+            kad = None
+
+    def _ok_src(x):
+        ip, port = x
+        try:
+            a, b, c, d = [int(v) for v in ip.split('.')]
+        except Exception:
+            return False
+        if (a, b, c, d) == (127, 0, 0, 1):
+            return True
+        if a == 0 or a >= 240 or a == 127 or (a == 169 and b == 254):
+            return False
+        if a <= 15 or 224 <= a <= 239:
+            return False
+        if b == 0 and c == 0:
+            return False
+        if not (0 < port < 65536):
+            return False
+        return True
+    sources = [x for x in sources if _ok_src(x)]
+    print('可用源地址 %d 个' % len(sources))
+    if not sources:
+        print('没找到源（该文件可能没被服务器收录，或所有源都离线）')
+        if kad is not None:
+            kad.close()
+        return False
+
+    if not os.path.exists(path) or os.path.getsize(path) != size:
+        with open(path, 'wb') as f:
+            f.truncate(size)
+    f = open(path, 'r+b')
+
+    missing = []
+    for pi in range(nparts):
+        base = pi * ED2K_TSIZE
+        plen = min(ED2K_TSIZE, size - base)
+        for off in range(0, plen, ED2K_BSIZE):
+            missing.append((pi, base + off, base + min(off + ED2K_BSIZE, plen)))
+    holding = [dict() for _ in range(nparts)]
+    part_hashes = [None] * nparts
+    lock = threading.Lock()
+    stats = {'bytes': 0}
+    t0 = time.time()
+
+    # 阶段一：并发握手，筛出能立即给槽的 peer
+    src_q = list(sources)
+    q_lock = threading.Lock()
+    ready = []
+    ready_lock = threading.Lock()
+    stop_probe = threading.Event()
+    stop_dl = threading.Event()
+
+    def probe():
+        while not stop_probe.is_set():
+            with q_lock:
+                if not src_q:
+                    return
+                ip, port = src_q.pop(0)
+            with ready_lock:
+                if len(ready) >= max(threads, 6):
+                    stop_probe.set()
+                    return
+            edp = _EdPeer(ip, port, fhash, size, None, lock, verbose)
+            try:
+                edp.connect(timeout)
+            except Exception as e:
+                if verbose:
+                    print('  %s:%d 不可用: %s' % (ip, port, e))
+                try:
+                    edp.sock.close()
+                except Exception:
+                    pass
+                continue
+            try:
+                probe_block = (0, min(ED2K_BSIZE, size))
+                if not edp.request([probe_block], max(6, timeout)):
+                    raise ValueError('试拉无数据')
+            except Exception as e:
+                if verbose:
+                    print('  %s:%d 试拉失败: %s' % (ip, port, e))
+                try:
+                    edp.sock.close()
+                except Exception:
+                    pass
+                continue
+            if not any(edp.has_part(i) for i in range(nparts)):
+                if verbose:
+                    print('  %s:%d 无所需分片，跳过' % (ip, port))
+                try:
+                    edp.sock.close()
+                except Exception:
+                    pass
+                continue
+            with ready_lock:
+                ready.append(edp)
+            if verbose:
+                print('  %s:%d 就绪 (%.1fs)' % (ip, port, time.time() - t0))
+
+    probe_threads = [threading.Thread(target=probe, daemon=True)
+                     for _ in range(min(len(sources), max(4, threads * 2)))]
+    for th in probe_threads:
+        th.start()
+    while any(t.is_alive() for t in probe_threads):
+        time.sleep(1)
+    stop_probe.set()
+    print('可用 peer %d 个' % len(ready))
+    if not ready:
+        f.close()
+        print('全部源握手失败（多半均已离线或拒绝服务）')
+        return False
+    for edp in ready:
+        for i, h in enumerate(edp.have_parts or []):
+            if i < nparts and part_hashes[i] is None:
+                part_hashes[i] = h
+
+    cov = []
+    for pi in range(nparts):
+        plen = min(ED2K_TSIZE, size - pi * ED2K_TSIZE)
+        cov.append(bytearray((plen + 1023) // 1024))
+
+    # 续传：已有数据的分片先用 hashset 校验，通过则跳过
+    for pi in range(nparts):
+        ph = part_hashes[pi]
+        if not ph:
+            continue
+        base = pi * ED2K_TSIZE
+        plen = min(ED2K_TSIZE, size - base)
+        try:
+            with open(path, 'rb') as rf:
+                rf.seek(base)
+                buf = rf.read(plen)
+        except Exception:
+            continue
+        if len(buf) == plen and _md4(buf) == ph:
+            for k in range(len(cov[pi])):
+                cov[pi][k] = 1
+            stats['bytes'] += plen
+            if verbose:
+                print('  分片 %d 已存在且校验通过，跳过' % (pi + 1))
+
+    # 阶段二：每个 peer 一个线程，从窗口队列取活
+    # 进度按 1KB 粒度记录（eMule 每包可能小于请求区间）
+    claimed_parts = [False] * nparts
+    block_lock = threading.Lock()
+
+    def first_missing(pi):
+        c = cov[pi]
+        for k in range(len(c)):
+            if not c[k]:
+                return k * 1024
+        return -1
+
+    def part_complete(pi):
+        return first_missing(pi) < 0
+
+    def mark(pi, a, length):
+        base = pi * ED2K_TSIZE
+        s0 = (a - base) // 1024
+        s1 = (a - base + length + 1023) // 1024
+        c = cov[pi]
+        new_bytes = 0
+        for k in range(s0, min(s1, len(c))):
+            if not c[k]:
+                c[k] = 1
+                new_bytes += min(1024, (len(c) - k) * 1024 if k == len(c) - 1 else 1024)
+        return new_bytes
+
+    def covered_bytes():
+        return sum(sum(c) * 1024 for c in cov)
+
+    windows = []
+    for pi in range(nparts):
+        plen = min(ED2K_TSIZE, size - pi * ED2K_TSIZE)
+        for off in range(0, plen, 552960):
+            windows.append([pi, off, min(off + 552960, plen)])
+    win_lock = threading.Lock()
+
+    def first_missing_in(pi, off, end):
+        base = pi * ED2K_TSIZE
+        c = cov[pi]
+        k = off // 1024
+        kend = end // 1024
+        while k < kend:
+            if not c[k]:
+                return k * 1024
+            k += 1
+        return -1
+
+    def worker(edp):
+        allowed = [edp.has_part(i) for i in range(nparts)]
+        while not stop_dl.is_set():
+            with win_lock:
+                w = None
+                for item in windows:
+                    if allowed[item[0]] and first_missing_in(*item) >= 0:
+                        w = item
+                        windows.remove(item)
+                        break
+            if w is None:
+                return
+            pi, woff, wend = w
+            base = pi * ED2K_TSIZE
+            idle = 0
+            try:
+                while not stop_dl.is_set():
+                    off = first_missing_in(pi, woff, wend)
+                    if off < 0:
+                        break
+                    end = min(off + 552960, wend)
+                    edp.send_request([(base + off, base + end)])
+                    got = edp.drain(3)
+                    if not got:
+                        idle += 1
+                        if idle >= 3:
+                            break
+                        continue
+                    idle = 0
+                    added = 0
+                    with lock:
+                        for (a, b), data in got.items():
+                            if a < base or a >= base + plen_of(pi) or len(data) != b - a:
+                                continue
+                            f.seek(a)
+                            f.write(data)
+                            added += mark(pi, a, len(data))
+                        stats['bytes'] += added
+            except Exception as e:
+                if verbose:
+                    print('  %s:%d 断开: %s' % (edp.ip, edp.port, e))
+            finally:
+                with win_lock:
+                    if first_missing_in(pi, woff, wend) >= 0:
+                        windows.append([pi, woff, wend])
+
+    def plen_of(pi):
+        return min(ED2K_TSIZE, size - pi * ED2K_TSIZE)
+
+    dl_threads = [threading.Thread(target=worker, args=(p,), daemon=True)
+                  for p in ready]
+    for th in dl_threads:
+        th.start()
+    last = 0
+    while any(t.is_alive() for t in dl_threads):
+        time.sleep(1)
+        with lock:
+            b = stats['bytes']
+        if time.time() - last >= 2:
+            last = time.time()
+            print('  %.1f%%  %.0f KB  %.1f KB/s' % (
+                100.0 * b / size, b / 1024.0,
+                b / 1024.0 / max(1.0, time.time() - t0)))
+    stop_dl.set()
+    for th in dl_threads:
+        th.join()
+    f.flush()
+    f.close()
+
+    missing_parts = [i + 1 for i in range(nparts) if not part_complete(i)]
+    if missing_parts:
+        print('未完成分片: %s' % ','.join(map(str, missing_parts)))
+        return False
+
+    bad = []
+    for pi in range(nparts):
+        ph = part_hashes[pi]
+        if ph is None:
+            continue
+        base = pi * ED2K_TSIZE
+        plen = min(ED2K_TSIZE, size - base)
+        with open(path, 'rb') as rf:
+            rf.seek(base)
+            buf = rf.read(plen)
+        if len(buf) != plen or _md4(buf) != ph:
+            bad.append(pi + 1)
+    if bad:
+        print('分片校验失败: %s' % ','.join(map(str, bad)))
+        return False
+    ok_hash, _, _ = ed2k_hash_file(path)
+    if ok_hash != fhash:
+        print('ed2k 哈希校验失败: %s != %s' % (ok_hash, fhash))
+        return False
+    print('完成: %s (%d 字节) 校验通过 %s  %.0f KB/s' % (
+        path, size, ok_hash, size / 1024.0 / max(1.0, time.time() - t0)))
+
+    if share_dir:
+        try:
+            os.makedirs(share_dir, exist_ok=True)
+            shared_path = os.path.join(share_dir, name)
+            if os.path.abspath(shared_path) != os.path.abspath(path):
+                shutil.copy2(path, shared_path)
+            server = EdShareServer({}, tcp_port, kad, verbose)
+            info = server.add_file(shared_path, name)
+            if kad is not None and info is not None:
+                kad.publish_source(fhash, name, size)
+            if seed_secs > 0:
+                print('电驴共享中，继续做种 %d 秒（TCP %d / UDP %d）' % (
+                    seed_secs, tcp_port, kad_port))
+                t0s = time.time()
+                while time.time() - t0s < seed_secs:
+                    time.sleep(1)
+            server.close()
+            if kad is not None:
+                kad.close()
+        except Exception as e:
+            if verbose:
+                print('  共享发布失败: %s' % e)
+    elif kad is not None:
+        kad.close()
+    return True
+
+
+def ed2k_scan_share(root, verbose=False):
+    """递归扫描目录，返回可共享的本地文件路径。"""
+    out = []
+    if not root or not os.path.isdir(root):
+        return out
+    max_size = 256 * 1024 * 1024 * 1024
+    for dirpath, _, files in os.walk(root):
+        for fn in files:
+            p = os.path.join(dirpath, fn)
+            try:
+                if not os.path.isfile(p) or os.path.getsize(p) > max_size:
+                    continue
+                out.append(p)
+            except OSError:
+                continue
+    if verbose:
+        print('  共享目录扫描到文件 %d 个' % len(out))
+    return out
+
+
+class EdShareServer:
+    """最小 eD2K TCP 回传服务：应答 hello、文件状态、hashset、块请求。"""
+
+    def __init__(self, catalog, tcp_port=4662, kad=None, verbose=False):
+        self.catalog = catalog
+        self.tcp_port = tcp_port
+        self.kad = kad
+        self.verbose = verbose
+        self.closed = False
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            self.sock.bind(('0.0.0.0', tcp_port))
+        except OSError:
+            self.sock.bind(('0.0.0.0', 0))
+        self.tcp_port = self.sock.getsockname()[1]
+        self.sock.listen(20)
+        self._thread = threading.Thread(target=self._accept)
+        self._thread.daemon = True
+        self._thread.start()
+
+    def add_file(self, path, name=None):
+        try:
+            h_hex, size, parts = ed2k_hash_file(path)
+            h = bytes.fromhex(h_hex)
+            name = name or os.path.basename(path)
+            self.catalog[h] = {
+                'path': path,
+                'name': name,
+                'size': size,
+                'parts': parts,
+            }
+            return self.catalog[h]
+        except Exception as e:
+            if self.verbose:
+                print('  加入共享失败 %s: %s' % (path, e))
+            return None
+
+    def _accept(self):
+        while not self.closed:
+            try:
+                conn, addr = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(conn, addr),
+                             daemon=True).start()
+
+    def _hello_answer(self):
+        tags = (_ed_tag_str(0x01, b'okshareserver') +
+                _ed_tag_int(0x11, 0x3c) +
+                _ed_tag_int(0x0f, self.tcp_port))
+        return _ed_pkt(0x4c, os.urandom(16) +
+                       struct.pack('<I', 0x11223344) +
+                       struct.pack('<H', self.tcp_port) +
+                       struct.pack('<I', 1) + tags +
+                       struct.pack('<I', 0) + struct.pack('<H', 0))
+
+    def _serve(self, conn, addr):
+        conn.settimeout(30)
+        ed = _EdSocket(conn)
+        try:
+            while not self.closed:
+                proto, op, pl = ed.recv_pkt(30)
+                if proto == 0xe3:
+                    if op == 0x01:
+                        conn.sendall(self._hello_answer())
+                    elif op in (0x58, 0x4f, 0x51, 0x54) and len(pl) >= 16:
+                        h = pl[:16]
+                        info = self.catalog.get(h)
+                        if info is None:
+                            conn.sendall(_ed_pkt(0x48, h))
+                            continue
+                        if op == 0x58:
+                            nb = info['name'].encode('utf-8', 'replace')
+                            conn.sendall(_ed_pkt(0x59, h +
+                                                 struct.pack('<I', len(nb)) + nb))
+                        elif op == 0x4f:
+                            nparts = len(info['parts'])
+                            bitlen = (nparts + 7) // 8
+                            bits = b'\xff' * bitlen
+                            if nparts % 8:
+                                bits = bits[:-1] + bytes(
+                                    [bits[-1] & ((1 << (nparts % 8)) - 1)])
+                            conn.sendall(_ed_pkt(0x50, h +
+                                                 struct.pack('<H', nparts) + bits))
+                        elif op == 0x51:
+                            conn.sendall(_ed_pkt(0x52,
+                                                 struct.pack('<H', len(info['parts'])) +
+                                                 b''.join(info['parts'])))
+                        elif op == 0x54:
+                            conn.sendall(_ed_pkt(0x55, b''))
+                    elif op == 0x47 and len(pl) >= 40:
+                        h = pl[:16]
+                        info = self.catalog.get(h)
+                        if info is None:
+                            continue
+                        starts = struct.unpack('<III', pl[16:28])
+                        ends = struct.unpack('<III', pl[28:40])
+                        for a, b in zip(starts, ends):
+                            if a >= b or b > info['size']:
+                                continue
+                            with open(info['path'], 'rb') as rf:
+                                rf.seek(a)
+                                data = rf.read(b - a)
+                            if len(data) != b - a:
+                                continue
+                            conn.sendall(_ed_pkt(0x46, h +
+                                                 struct.pack('<I', a) +
+                                                 struct.pack('<I', b) + data))
+                elif proto == 0xc5 and op == 0x01:
+                    conn.sendall(b'\xc5' + struct.pack('<I', 1) + b'\x02')
+        except Exception:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def close(self):
+        self.closed = True
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def run_ed2k_share(root, tcp_port=4662, kad_port=4672, serve_secs=0,
+                   verbose=False):
+    """扫描本地目录，计算电驴哈希并通过 KAD 发布源。"""
+    server = EdShareServer({}, tcp_port, None, verbose)
+    for p in ed2k_scan_share(root, verbose):
+        server.add_file(p)
+    kad = None
+    try:
+        kad = EdKadNode(server.tcp_port, kad_port, verbose)
+        kad.bootstrap()
+        for h, info in server.catalog.items():
+            kad.publish_source(h.hex(), info['name'], info['size'])
+        print('共享 %d 个文件，TCP %d / UDP %d' % (
+            len(server.catalog), server.tcp_port, kad.udp_port))
+        if serve_secs > 0:
+            t0 = time.time()
+            while time.time() - t0 < serve_secs:
+                time.sleep(1)
+    finally:
+        server.close()
+        if kad is not None:
+            kad.close()
+    return True
+
+# =========================================================
+# BitTorrent（纯标准库：.torrent + tracker + 直连对等 + webseed）
+# =========================================================
+
+import collections
+import random
+import struct
+
+
+class BTError(Exception):
+    pass
+
+
+def bdecode(data, _depth=0):
+    """最小 bencode 解码器，返回 (值, 消费字节数)。"""
+    if isinstance(data, str):
+        data = data.encode('latin-1')
+
+    def parse(i, depth):
+        if depth > 64:
+            raise BTError('bencode 嵌套过深')
+        c = data[i:i + 1]
+        if c == b'i':
+            j = data.index(b'e', i)
+            return int(data[i + 1:j]), j + 1
+        if c == b'l':
+            i += 1
+            out = []
+            while data[i:i + 1] != b'e':
+                v, i = parse(i, depth + 1)
+                out.append(v)
+            return out, i + 1
+        if c == b'd':
+            i += 1
+            out = {}
+            while data[i:i + 1] != b'e':
+                k, i = parse(i, depth + 1)
+                v, i = parse(i, depth + 1)
+                out[k] = v
+            return out, i + 1
+        if c.isdigit():
+            j = data.index(b':', i)
+            n = int(data[i:j])
+            return data[j + 1:j + 1 + n], j + 1 + n
+        raise BTError('不是 bencode 数据: %r' % data[i:i + 20])
+
+    return parse(0, _depth)
+
+
+def bencode(obj):
+    if isinstance(obj, bool):
+        raise BTError('bencode 不支持 bool')
+    if isinstance(obj, int):
+        return b'i%de' % obj
+    if isinstance(obj, bytes):
+        return b'%d:%s' % (len(obj), obj)
+    if isinstance(obj, str):
+        return bencode(obj.encode())
+    if isinstance(obj, (list, tuple)):
+        return b'l' + b''.join(bencode(x) for x in obj) + b'e'
+    if isinstance(obj, dict):
+        out = b''
+        for k in sorted(obj.keys(), key=lambda x: x if isinstance(x, bytes) else str(x).encode()):
+            out += bencode(k) + bencode(obj[k])
+        return b'd' + out + b'e'
+    raise BTError('无法 bencode 的类型 %r' % type(obj))
+
+
+def _bt_exact(sock, n):
+    buf = b''
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise BTError('对端断开')
+        buf += chunk
+    return buf
+
+
+def _bt_msg(sock, op, payload=b''):
+    return struct.pack('>I', len(payload) + 1) + bytes([op]) + payload
+
+
+def _bt_read(sock, timeout):
+    """读一条消息，返回 (消息号, 载荷)；keepalive 为 (None, b'')。"""
+    sock.settimeout(timeout)
+    ln = struct.unpack('>I', _bt_exact(sock, 4))[0]
+    if ln == 0:
+        return None, b''
+    if ln > 1024 * 1024:
+        raise BTError('消息过大')
+    body = _bt_exact(sock, ln)
+    return body[0], body[1:]
+
+
+# ------------------------------------------------------------
+# DHT（BEP 5）：纯标准库实现的精简 Kademlia
+# -----------------------------------------------------------
+DHT_BOOTSTRAP = [('router.bittorrent.com', 6881),
+                 ('dht.transmissionbt.com', 6881),
+                 ('router.utorrent.com', 6881)]
+
+STUN_SERVERS = [('stun.stunprotocol.org', 3478),
+                ('stun.l.google.com', 19302),
+                ('stun.miwifi.com', 3478)]
+
+
+def _stun_parse_addr(data):
+    """解析 STUN 0x0001 应答里的 MAPPED/XOR-MAPPED-ADDRESS。"""
+    if len(data) < 20 or data[0] != 0x01 or data[1] != 0x01:
+        return None
+    alen = struct.unpack('>H', data[2:4])[0]
+    off = 20
+    end = min(20 + alen, len(data))
+    while off + 4 <= end:
+        t, l = struct.unpack('>HH', data[off:off + 4])
+        val = data[off + 4:off + 4 + l]
+        if l >= 8 and t in (0x0001, 0x0020):
+            port = struct.unpack('>H', val[2:4])[0]
+            if t == 0x0020:
+                port ^= 0x2112
+                ip = struct.unpack('>I', val[4:8])[0] ^ 0x2112A442
+                return socket.inet_ntoa(struct.pack('>I', ip)), port
+            return socket.inet_ntoa(val[4:8]), port
+        off += 4 + ((l + 3) & ~3)
+    return None
+
+
+class UdpTransport(object):
+    """BT/DHT/UDP tracker 复用的 UDP 端点：参考 okrp 的 STUN 发现、
+    出口网卡绑定和打洞探针，保持纯标准库单文件。"""
+
+    def __init__(self, family=4, port=0, iface=None, verbose=False):
+        self.family = family
+        self.verbose = verbose
+        af = socket.AF_INET6 if family == 6 else socket.AF_INET
+        anyaddr = '::' if family == 6 else '0.0.0.0'
+        self.sock = socket.socket(af, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        iface_name = iface or os.environ.get('OKWEBVIEW_BIND_IFACE')
+        if iface_name and hasattr(socket, 'SO_BINDTODEVICE'):
+            try:
+                self.sock.setsockopt(socket.SOL_SOCKET,
+                                     socket.SO_BINDTODEVICE,
+                                     iface_name.encode())
+            except OSError as e:
+                if self.verbose:
+                    print('  绑定网卡 %s 失败: %s' % (iface_name, e))
+        try:
+            self.sock.bind((anyaddr, port))
+        except OSError:
+            self.sock.bind((anyaddr, 0))
+        self.port = self.sock.getsockname()[1]
+        self.mapped_ip = None
+        self.mapped_port = None
+        self.raw_listeners = []
+        self._seq = 0
+
+    def stun(self, servers, timeout=3):
+        servers = servers or STUN_SERVERS
+        if isinstance(servers, str):
+            servers = [x.strip() for x in servers.split(',') if x.strip()]
+        for item in servers:
+            if isinstance(item, str):
+                host, _, port = item.rpartition(':')
+                port = int(port or 3478)
+            else:
+                host, port = item
+            try:
+                addr = socket.getaddrinfo(host, port, self.sock.family,
+                                          socket.SOCK_DGRAM)[0][4]
+                tid = os.urandom(12)
+                req = struct.pack('>HHI12s', 0x0001, 0, 0x2112A442, tid)
+                self.sock.sendto(req, addr)
+                self.sock.settimeout(timeout)
+                data, _ = self.sock.recvfrom(2048)
+                mapped = _stun_parse_addr(data)
+                if mapped:
+                    self.mapped_ip, self.mapped_port = mapped
+                    if self.verbose:
+                        print('  STUN 映射: %s:%d' % mapped)
+                    return mapped
+            except Exception:
+                continue
+        return None
+
+    def add_raw_listener(self, fn):
+        self.raw_listeners.append(fn)
+
+        def remove():
+            try:
+                self.raw_listeners.remove(fn)
+            except ValueError:
+                pass
+        return remove
+
+    def raw_in(self, addr, data):
+        for fn in list(self.raw_listeners):
+            try:
+                if fn(addr, data):
+                    return
+            except Exception:
+                continue
+
+    def punch(self, addr, count=3, gap=0.08):
+        if not addr or not addr[1]:
+            return
+        if ':' in addr[0] and self.family != 6:
+            return
+        self._seq += 1
+        pkt = b'OKRP' + bytes([1]) + struct.pack('>II', self._seq, 0)
+        for _ in range(count):
+            try:
+                self.sock.sendto(pkt, addr)
+            except OSError:
+                return
+            time.sleep(gap)
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def _xor_dist(a, b):
+    return int.from_bytes(bytes(x ^ y for x, y in zip(a, b)), 'big')
+
+
+def _pack_nodes(nodes, af=4):
+    buf = b''
+    for nid, (ip, port) in nodes[:8]:
+        try:
+            ipb = socket.inet_pton(socket.AF_INET6 if af == 6 else socket.AF_INET, ip)
+        except OSError:
+            continue
+        buf += nid + ipb + struct.pack('>H', port)
+    return buf
+
+
+def _unpack_nodes(raw, af=4):
+    step = 38 if af == 6 else 26
+    fam = socket.AF_INET6 if af == 6 else socket.AF_INET
+    out = []
+    for i in range(0, len(raw) - step + 1, step):
+        nid = raw[i:i + 20]
+        ip = socket.inet_ntop(fam, raw[i + 20:i + 20 + (16 if af == 6 else 4)])
+        port = struct.unpack('>H', raw[i + step - 2:i + step])[0]
+        if port:
+            out.append((nid, (ip, port)))
+    return out
+
+
+def _unpack_peers6(raw):
+    out = []
+    for i in range(0, len(raw) - 17, 18):
+        ip = socket.inet_ntop(socket.AF_INET6, raw[i:i + 16])
+        port = struct.unpack('>H', raw[i + 16:i + 18])[0]
+        if port:
+            out.append((ip, port))
+    return out
+
+
+def _unpack_peers(raw):
+    out = []
+    for i in range(0, len(raw) - 5, 6):
+        ip = socket.inet_ntoa(raw[i:i + 4])
+        port = struct.unpack('>H', raw[i + 4:i + 6])[0]
+        if port:
+            out.append((ip, port))
+    return out
+
+
+class DHTNode(object):
+    """UDP DHT 节点：bootstrap、find_node、get_peers、announce_peer、被动应答。"""
+
+    def __init__(self, port=6881, bt_port=None, verbose=False, family=4,
+                 transport=None):
+        self.family = family
+        self.id = os.urandom(20)
+        self.bt_port = bt_port or port
+        self.verbose = verbose
+        self.nodes = {}          # nid -> [ip, port, last_seen]
+        self.extra6 = []         # v4 节点返回的 nodes6，喂给 v6 实例
+        self.peers = {}          # infohash -> set(addr) 自己收到的 announce
+        self.tokens = {}         # token -> (addr, infohash)
+        self.lock = threading.Lock()
+        self.pending = {}        # tid -> [Event, response]
+        self._tid = 0
+        self._seq = 0
+        self.closed = False
+        self._owns_sock = transport is None
+        self.transport = transport
+        if transport is not None:
+            self.sock = transport.sock
+            self.port = transport.port
+            self.family = transport.family
+        else:
+            af = socket.AF_INET6 if family == 6 else socket.AF_INET
+            anyaddr = '::' if family == 6 else '0.0.0.0'
+            self.sock = socket.socket(af, socket.SOCK_DGRAM)
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                self.sock.bind((anyaddr, port))
+            except OSError:
+                self.sock.bind((anyaddr, 0))
+            self.port = self.sock.getsockname()[1]
+        self.sock.settimeout(0.3)
+        self._thread = threading.Thread(target=self._loop)
+        self._thread.daemon = True
+        self._thread.start()
+
+    # ---- 底层收发 ----
+    def _next_tid(self):
+        self._seq += 1
+        return struct.pack('>H', self._seq & 0xffff)
+
+    def _send(self, msg, addr):
+        try:
+            self.sock.sendto(bencode(msg), addr)
+        except OSError:
+            pass
+
+    def call(self, addr, q, args, timeout=4):
+        tid = self._next_tid()
+        ev = threading.Event()
+        with self.lock:
+            self.pending[tid] = [ev, None]
+        msg = {b't': tid, b'y': b'q', b'q': q.encode(), b'a': args}
+        self._send(msg, addr)
+        ev.wait(timeout)
+        with self.lock:
+            item = self.pending.pop(tid, None)
+        if item and item[1] is not None:
+            r = item[1]
+            if r.get(b'y') == b'r':
+                return r.get(b'r') or {}
+        return None
+
+    def _token(self, ip):
+        return hashlib.sha1(ip.encode() + b'okshareserver-dht').digest()[:8]
+
+    def _loop(self):
+        while not self.closed:
+            try:
+                data, addr = self.sock.recvfrom(65536)
+            except socket.timeout:
+                continue
+            except OSError:
+                if self.closed:
+                    return
+                continue
+            try:
+                msg, _ = bdecode(data)
+            except Exception:
+                if self.transport:
+                    self.transport.raw_in(addr, data)
+                continue
+            if not isinstance(msg, dict):
+                continue
+            y = msg.get(b'y')
+            if y == b'r':
+                with self.lock:
+                    item = self.pending.get(msg.get(b't'))
+                if item:
+                    item[1] = msg
+                    item[0].set()
+                self._add_node(addr, msg.get(b'r', {}).get(b'id'))
+            elif y == b'q':
+                try:
+                    self._answer(msg, addr)
+                except Exception:
+                    pass
+
+    def _add_node(self, addr, nid):
+        if not nid or len(nid) != 20 or addr[0] in ('0.0.0.0', '::'):
+            return
+        if (self.family == 6) != (':' in addr[0]):
+            return
+        import time
+        with self.lock:
+            if len(self.nodes) > 600:
+                oldest = min(self.nodes.items(), key=lambda kv: kv[1][2])
+                self.nodes.pop(oldest[0], None)
+            self.nodes[nid] = [addr[0], addr[1], time.time()]
+
+    def _answer(self, msg, addr):
+        import time
+        q = msg.get(b'q')
+        a = msg.get(b'a') or {}
+        tid = msg.get(b't', b'')
+        r = {b'id': self.id}
+        if q == b'ping':
+            pass
+        elif q == b'find_node':
+            tgt = a.get(b'target') or self.id
+            r[b'nodes' if self.family == 4 else b'nodes6'] = _pack_nodes(
+                self._closest(tgt), self.family)
+        elif q == b'get_peers':
+            ih = a.get(b'info_hash') or b''
+            r[b'token'] = self._token(addr[0])
+            with self.lock:
+                vals = self.peers.get(ih)
+            if vals:
+                packed = []
+                for ip, prt in list(vals)[:50]:
+                    fam = socket.AF_INET6 if ':' in ip else socket.AF_INET
+                    try:
+                        packed.append(socket.inet_pton(fam, ip) + struct.pack('>H', prt))
+                    except OSError:
+                        continue
+                r[b'values'] = packed
+            else:
+                r[b'nodes' if self.family == 4 else b'nodes6'] = _pack_nodes(
+                    self._closest(ih), self.family)
+            self.tokens[r[b'token']] = (addr[0], ih)
+        elif q == b'announce_peer':
+            ih = a.get(b'info_hash') or b''
+            port = a.get(b'port') or 0
+            if a.get(b'implied_port'):
+                port = addr[1]
+            with self.lock:
+                if ih and port and len(self.peers.get(ih, ())) < 200:
+                    self.peers.setdefault(ih, set()).add((addr[0], int(port)))
+            r[b'id'] = self.id
+        else:
+            return
+        self._send({b't': tid, b'y': b'r', b'r': r}, addr)
+
+    def _closest(self, target, limit=8):
+        with self.lock:
+            items = list(self.nodes.items())
+        items.sort(key=lambda kv: _xor_dist(kv[0], target))
+        return [(nid, (v[0], v[1])) for nid, v in items[:limit]]
+
+    # ---- 对外 ----
+    def bootstrap(self, timeout=12):
+        import time
+        for host, port in DHT_BOOTSTRAP:
+            try:
+                if self.family == 6:
+                    addr = socket.getaddrinfo(host, port, socket.AF_INET6,
+                                              socket.SOCK_DGRAM)[0][4][:2]
+                else:
+                    addr = (socket.gethostbyname(host), port)
+            except OSError:
+                continue
+            r = self.call(addr, 'find_node',
+                          {b'id': self.id, b'target': self.id, b'want': [b'n4', b'n6']},
+                          timeout=timeout)
+            if r:
+                self._add_node(addr, r.get(b'id'))
+                for nid, a in _unpack_nodes(r.get(b'nodes', b'')):
+                    self._add_node(a, nid)
+                if self.family == 4:
+                    self.extra6.extend(_unpack_nodes(r.get(b'nodes6', b''), 6))
+        if self.verbose:
+            print('  DHT 引导完成，节点 %d 个' % len(self.nodes))
+        return len(self.nodes)
+
+    def seed_nodes(self, pairs):
+        n = 0
+        for nid, a in pairs:
+            if self.family == 6 and ':' not in a[0]:
+                continue
+            self._add_node(a, nid)
+            n += 1
+        return n
+
+    def get_peers(self, infohash, timeout=30, want=60):
+        """迭代查找 infohash 的 peer，返回 (addr 集合, 可 announce 的 token 列表)。"""
+        import time
+        deadline = time.time() + timeout
+        seen = set()
+        found = set()
+        tokens = []
+        with self.lock:
+            pool = [(nid, (v[0], v[1]), v[2]) for nid, v in self.nodes.items()]
+        pool.sort(key=lambda x: _xor_dist(x[0], infohash))
+        attempts = 0
+        while pool and time.time() < deadline and attempts < 60:
+            batch = []
+            for item in pool:
+                if item[1] in seen:
+                    continue
+                seen.add(item[1])
+                batch.append(item)
+                if len(batch) >= 6:
+                    break
+            pool = [x for x in pool if x[1] not in seen]
+            if not batch:
+                break
+            results = [None] * len(batch)
+
+            def one(i, addr):
+                results[i] = self.call(addr, 'get_peers',
+                                       {b'id': self.id, b'info_hash': infohash,
+                                        b'want': [b'n4', b'n6']},
+                                       timeout=min(4, max(1, deadline - time.time())))
+
+            import threading as _th
+            threads = [_th.Thread(target=one, args=(i, a[1])) for i, a in enumerate(batch)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(max(1, deadline - time.time()))
+            for i, item in enumerate(batch):
+                attempts += 1
+                r = results[i]
+                if not r:
+                    continue
+                self._add_node(item[1], r.get(b'id'))
+                vals = r.get(b'values')
+                if isinstance(vals, bytes):
+                    vals = [vals]
+                if isinstance(vals, list):
+                    for v in vals:
+                        if not isinstance(v, bytes):
+                            continue
+                        if self.family == 6:
+                            found.update(_unpack_peers6(v))
+                        else:
+                            found.update(_unpack_peers(v))
+                if r.get(b'token'):
+                    tokens.append((item[1], r[b'token']))
+                for nid, a in _unpack_nodes(r.get(b'nodes', b'')):
+                    self._add_node(a, nid)
+                    pool.append((nid, a, time.time()))
+                if self.family == 4:
+                    self.extra6.extend(_unpack_nodes(r.get(b'nodes6', b''), 6))
+            pool.sort(key=lambda x: _xor_dist(x[0], infohash))
+            if self.verbose and found:
+                print('  DHT 已找到 %d 个 peer' % len(found))
+        return found, tokens
+
+    def announce(self, infohash, tokens, port=None):
+        port = port or self.bt_port
+        ok = 0
+        for addr, token in tokens[:40]:
+            r = self.call(addr, 'announce_peer',
+                          {b'id': self.id, b'info_hash': infohash,
+                           b'port': port, b'token': token, b'implied_port': 1}, timeout=3)
+            if r:
+                ok += 1
+        if self.verbose:
+            print('  DHT announce 成功 %d/%d' % (ok, len(tokens[:40])))
+        return ok
+
+    def close(self):
+        self.closed = True
+        if not self._owns_sock:
+            return
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class LSD(object):
+    """BEP 14 本地节点发现：UDP 组播广播 infohash。"""
+
+    GROUP = ('239.192.152.143', 6771)
+
+    def __init__(self, bt_port, infohash_hex, verbose=False):
+        self.bt_port = bt_port
+        self.ih = infohash_hex
+        self.verbose = verbose
+        self.cb = None
+        self.closed = False
+        self.sock = None
+
+    def start(self, cb):
+        self.cb = cb
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(('0.0.0.0', 6771))
+            mreq = struct.pack('4s4s', socket.inet_aton(self.GROUP[0]),
+                               socket.inet_aton('0.0.0.0'))
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+            sock.settimeout(0.5)
+        except OSError as e:
+            if self.verbose:
+                print('  LSD 不可用: %s' % e)
+            return False
+        self.sock = sock
+        self._announce()
+        t = threading.Thread(target=self._loop)
+        t.daemon = True
+        t.start()
+        if self.verbose:
+            print('  LSD 已启动（239.192.152.143:6771）')
+        return True
+
+    def _announce(self):
+        msg = ('BT-SEARCH * HTTP/1.1\r\nHost: 239.192.152.143:6771\r\n'
+               'Port: %d\r\nInfohash: %s\r\ncookie: %s\r\n\r\n'
+               % (self.bt_port, self.ih, os.urandom(4).hex()))
+        for dest in (self.GROUP, ('127.0.0.1', 6771)):
+            try:
+                self.sock.sendto(msg.encode(), dest)
+            except OSError:
+                pass
+
+    def _loop(self):
+        while not self.closed:
+            try:
+                data, addr = self.sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            txt = data.decode('latin-1')
+            if not txt.startswith('BT-SEARCH'):
+                continue
+            port, ih = 0, ''
+            for line in txt.split('\r\n')[1:]:
+                if ':' not in line:
+                    continue
+                k, v = line.split(':', 1)
+                k, v = k.strip().lower(), v.strip()
+                if k == 'port':
+                    port = int(v) if v.isdigit() else 0
+                elif k == 'infohash':
+                    ih = v.lower()
+            if ih == self.ih and port and self.cb:
+                self.cb((addr[0], port))
+                msg = ('BT-SEARCH * HTTP/1.1\r\nHost: 239.192.152.143:6771\r\n'
+                       'Port: %d\r\nInfohash: %s\r\n\r\n' % (self.bt_port, self.ih))
+                for dest in (self.GROUP, addr):
+                    try:
+                        self.sock.sendto(msg.encode(), dest)
+                    except OSError:
+                        pass
+
+    def close(self):
+        self.closed = True
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+
+class BTClient(object):
+    """单个 torrent 下载。tracker 拿 peer 列表，直连拉 piece，sha1 校验，webseed 兜底。"""
+
+    def __init__(self, source, out_dir='.', threads=6, timeout=30,
+                 limit_pieces=None, insecure=False, verbose=True, port=None,
+                 peers_extra=None, resume=True, use_dht=True, seed_secs=0,
+                 iface=None, stun_server=None, punch=True):
+        self.out_dir = out_dir
+        self.threads = max(1, int(threads))
+        self.timeout = timeout
+        self.limit_pieces = limit_pieces
+        self.insecure = insecure
+        self.verbose = verbose
+        self.port = port or random.randint(6881, 6889)
+        self.peer_id = b'-OK0001-' + ''.join(
+            random.choice('0123456789abcdef') for _ in range(12)).encode()
+        self.done = 0
+        self.lock = threading.Lock()
+        self.wlock = threading.Lock()
+        self.queue = collections.deque()
+        self.resume = resume
+        self.peers_extra = list(peers_extra or [])
+        self.dead = set()
+        self._pid_seq = 0
+        self._dead_reset = 0
+        self.pfail = {}
+        self._rr = 0
+        self.peer_hits = 0
+        self.webseed_hits = 0
+        self.bad_hash = 0
+        self.errors = []
+        self._stop = False
+        self._ctx = ssl._create_unverified_context() if insecure else None
+        self.use_dht = use_dht
+        self.iface = iface
+        self.stun_server = stun_server
+        self.punch_enabled = punch
+        self.udp4 = None
+        self.udp6 = None
+        self.dht = []
+        data = source
+        if isinstance(source, str) and os.path.exists(source):
+            with open(source, 'rb') as f:
+                data = f.read()
+        if isinstance(data, str):
+            data = data.encode('latin-1')
+        self.magnet = False
+        self.info_raw = None
+        self.ext = {}
+        self.have = set()
+        self.peers = []
+        self._serve_sock = None
+        self.lsd = None
+        self.seed_secs = seed_secs
+        if data.strip()[:7].lower() == b'magnet:':
+            self._parse_magnet(data.decode('utf-8', 'replace'))
+        else:
+            self._load(data)
+
+    # ---------- 元数据 ----------
+    def _load(self, data, force_infohash=None):
+        meta, _ = bdecode(data)
+        if not isinstance(meta, dict) or b'info' not in meta:
+            raise BTError('缺少 info，不是有效 torrent')
+        info = meta[b'info']
+        self.info = info
+        self.meta = meta
+        self.name = info.get(b'name', b'download').decode('utf-8', 'replace')
+        self.piece_len = int(info[b'piece length'])
+        raw = info[b'pieces']
+        self.pieces = [raw[i:i + 20] for i in range(0, len(raw), 20)]
+        if not self.pieces:
+            raise BTError('pieces 为空')
+        self.n_pieces = len(self.pieces)
+        self.files = []
+        if b'files' in info:
+            off = 0
+            for f in info[b'files']:
+                parts = [p.decode('utf-8', 'replace') for p in f[b'path']]
+                rel = os.path.join(self.name, *(parts or ['part%d' % off]))
+                ln = int(f[b'length'])
+                self.files.append((rel, off, ln))
+                off += ln
+            self.total = off
+        else:
+            self.total = int(info[b'length'])
+            self.files.append((self.name, 0, self.total))
+        self.infohash = force_infohash or hashlib.sha1(bencode(info)).digest()
+        if self.info_raw is None:
+            self.info_raw = bencode(info)
+        self.announce_urls = []
+        meta_l = dict((k.lower(), v) for k, v in meta.items())
+        al = meta_l.get(b'announce-list')
+        if al:
+            for tier in al:
+                if isinstance(tier, list):
+                    self.announce_urls.extend(u.decode('utf-8', 'replace') for u in tier)
+                else:
+                    self.announce_urls.append(tier.decode('utf-8', 'replace'))
+        if meta_l.get(b'announce'):
+            self.announce_urls.insert(0, meta_l[b'announce'].decode('utf-8', 'replace'))
+
+    def piece_length(self, idx):
+        return min(self.piece_len, self.total - idx * self.piece_len)
+
+    # ---------- 磁力链接 ----------
+    def _parse_magnet(self, s):
+        self.magnet = True
+        params = urllib.parse.parse_qs(urllib.parse.urlsplit(s).query)
+        xt = (params.get('xt') or [''])[0]
+        if 'btih:' not in xt.lower():
+            raise BTError('只支持 btih 磁力链接')
+        h = xt.lower().split('btih:', 1)[-1].strip()
+        if len(h) == 40:
+            self.infohash = bytes.fromhex(h)
+        elif len(h) == 32:
+            self.infohash = base64.b32decode(h.upper())
+        else:
+            raise BTError('磁力链接的 btih 长度不对')
+        self.name = (params.get('dn') or ['download'])[0]
+        self.announce_urls = list(params.get('tr') or [])
+        self.meta = None
+        self.info = None
+        self.info_raw = None
+        self.pieces = []
+        self.n_pieces = 0
+        self.total = 0
+        self.piece_len = 0
+        self.files = []
+
+    def _fetch_metadata(self, timeout=60):
+        print('  磁力链接：先从 DHT 取元数据…')
+        peers = []
+        if self.use_dht:
+            self._start_dht()
+            for node in self.dht:
+                try:
+                    if not node.bootstrap():
+                        continue
+                    got, tokens = node.get_peers(self.infohash, timeout=min(30, timeout))
+                    peers.extend(sorted(got))
+                    node.announce(self.infohash, tokens)
+                    if self.verbose:
+                        print('  DHT%s 找到 peer %d 个' % ('v6' if node.family == 6 else 'v4', len(got)))
+                except Exception as e:
+                    if self.verbose:
+                        print('  DHT 失败: %s' % e)
+        if self.announce_urls:
+            try:
+                peers.extend(self.announce())
+            except Exception as e:
+                print('  tracker 失败: %s' % e)
+        peers.extend(self.peers_extra)
+        seen, uniq = set(), []
+        for p in peers:
+            if p not in seen:
+                seen.add(p)
+                uniq.append(p)
+        print('  待尝试 peer %d 个' % len(uniq))
+        deadline = time.time() + timeout
+        for peer in uniq[:60]:
+            if time.time() > deadline:
+                break
+            try:
+                info_raw = self._meta_from_peer(peer, min(15, max(3, deadline - time.time())))
+            except Exception as e:
+                if self.verbose:
+                    print('  元数据 %s:%d 失败: %s' % (peer[0], peer[1], e))
+                continue
+            if hashlib.sha1(info_raw).digest() != self.infohash:
+                if self.verbose:
+                    print('  元数据 sha1 与 infohash 不符')
+                continue
+            try:
+                info, _ = bdecode(info_raw)
+            except Exception:
+                continue
+            meta = {b'info': info}
+            if self.announce_urls:
+                meta[b'announce'] = self.announce_urls[0].encode()
+                meta[b'announce-list'] = [[u.encode()] for u in self.announce_urls]
+            self.info_raw = info_raw
+            self._load(bencode(meta), force_infohash=self.infohash)
+            self.info_raw = info_raw
+            self.magnet = False
+            print('  元数据取到：%s（%d 个分片）' % (self.name, self.n_pieces))
+            return True
+        raise BTError('没有从 DHT/peer 取到元数据（可能暂时没有做种者）')
+
+    def _meta_from_peer(self, peer, timeout):
+        sock, remote_ext = self._peer_handshake(peer, timeout)
+        try:
+            if not remote_ext:
+                raise BTError('对端不支持扩展协议')
+            self._send_ext(sock)
+            self.ext[sock] = {}
+            size = 0
+            my_id = None
+            deadline = time.time() + timeout
+            while time.time() < deadline and not size:
+                mid, payload = _bt_read(sock, max(1, deadline - time.time()))
+                if mid != 20 or not payload:
+                    continue
+                if payload[0] != 0:
+                    continue
+                d, _ = bdecode(payload[1:])
+                self.ext[sock] = d
+                size = int(d.get(b'metadata_size') or 0)
+                my_id = (d.get(b'm') or {}).get(b'ut_metadata')
+            if not size:
+                raise BTError('对端未提供元数据')
+            if not my_id:
+                raise BTError('对端不支持 ut_metadata')
+            n = (size + 16383) // 16384
+            buf = {}
+            for i in range(n):
+                req = {b'msg_type': 0, b'piece': i}
+                sock.sendall(_bt_msg(sock, 20, bytes([my_id]) + bencode(req)))
+            while len(buf) < n and time.time() < deadline:
+                mid, payload = _bt_read(sock, max(1, deadline - time.time()))
+                if mid != 20 or not payload or payload[0] != my_id:
+                    continue
+                d, used = bdecode(payload[1:])
+                if d.get(b'msg_type') == 1:
+                    buf[int(d.get(b'piece', 0))] = payload[1 + used:]
+                elif d.get(b'msg_type') == 2:
+                    raise BTError('对端拒绝元数据请求')
+            if len(buf) < n:
+                raise BTError('元数据分片不全')
+            raw = b''.join(buf[i] for i in range(n) if i in buf)
+            return raw[:size]
+        finally:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    # ---------- 扩展协议（BEP 10 / PEX） ----------
+    def _punch_peer(self, peer):
+        if not self.punch_enabled or not peer:
+            return
+        self._init_udp()
+        trans = self.udp6 if ':' in peer[0] else self.udp4
+        if trans:
+            try:
+                trans.punch(peer)
+            except OSError:
+                pass
+
+    def _peer_handshake(self, peer, timeout):
+        self._punch_peer(peer)
+        sock = socket.create_connection(peer, max(3, min(timeout, 12)))
+        try:
+            sock.settimeout(timeout)
+            with self.lock:
+                self._pid_seq += 1
+                seq = self._pid_seq
+            pid = b'-OK0001-' + ('%012d' % (seq % 10**12)).encode()
+            res = bytearray(8)
+            res[5] |= 0x10
+            sock.sendall(b'\x13BitTorrent protocol' + bytes(res) + self.infohash + pid)
+            hi = _bt_exact(sock, 68)
+            if hi[1:20] != b'BitTorrent protocol':
+                raise BTError('握手格式不对')
+            if hi[28:48] != self.infohash:
+                raise BTError('infohash 不匹配')
+            return sock, bool(hi[25] & 0x10)
+        except Exception:
+            try:
+                sock.close()
+            except Exception:
+                pass
+            raise
+
+    def _send_ext(self, sock, metadata_size=None):
+        d = {b'm': {b'ut_metadata': 1, b'ut_pex': 2}, b'v': b'okshareserver/0.1'}
+        if metadata_size:
+            d[b'metadata_size'] = metadata_size
+        sock.sendall(_bt_msg(sock, 20, b'\x00' + bencode(d)))
+
+    def _handle_ext(self, sock, payload):
+        if not payload:
+            return
+        if payload[0] == 0:
+            try:
+                d, _ = bdecode(payload[1:])
+            except Exception:
+                return
+            if isinstance(d, dict):
+                self.ext[sock] = d
+            return
+        d = self.ext.get(sock) or {}
+        m = d.get(b'm') or {}
+        if payload[0] == m.get(b'ut_pex'):
+            try:
+                x, _ = bdecode(payload[1:])
+            except Exception:
+                return
+            added = x.get(b'added') if isinstance(x, dict) else None
+            if isinstance(added, bytes):
+                for p in _unpack_peers(added):
+                    self._add_peer(p)
+
+    def _is_self(self, p):
+        if p[1] != self.port:
+            return False
+        if p[0] in ('127.0.0.1', '::1', '::ffff:127.0.0.1'):
+            return True
+        try:
+            return p[0] == socket.gethostbyname(socket.gethostname())
+        except OSError:
+            return False
+
+    def _add_peer(self, p):
+        if self._is_self(p):
+            return
+        with self.lock:
+            if p in self.peers or len(self.peers) >= 4000:
+                return
+            self.peers.append(p)
+            self.pfail.pop(p, None)
+            self.dead.discard(p)
+
+    # ---------- 被动监听 / 做种 ----------
+    def start_serve(self):
+        for p in range(self.port, self.port + 8):
+            sock = None
+            try:
+                s6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+                s6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                s6.bind(('::', p))
+                s6.listen(20)
+                s6.settimeout(1)
+                sock = s6
+            except OSError:
+                if s6 is not None:
+                    s6.close()
+            if sock is None:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                try:
+                    sock.bind(('0.0.0.0', p))
+                    sock.listen(20)
+                    sock.settimeout(1)
+                except OSError:
+                    sock.close()
+                    continue
+            self.port = p
+            self._serve_sock = sock
+            break
+        else:
+            if self.verbose:
+                print('  监听端口失败，上传不可用')
+            return False
+        t = threading.Thread(target=self._accept_loop)
+        t.daemon = True
+        t.start()
+        if self.verbose:
+            print('  监听 %d 端口，可被其它客户端连入' % self.port)
+        return True
+
+    def _accept_loop(self):
+        while not self._stop:
+            try:
+                conn, addr = self._serve_sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            t = threading.Thread(target=self._serve_conn, args=(conn, addr))
+            t.daemon = True
+            t.start()
+
+    def _bitfield(self):
+        n = getattr(self, 'n_pieces', 0) or 0
+        bf = bytearray((n + 7) // 8)
+        for i in self.have:
+            bf[i // 8] |= 1 << (7 - i % 8)
+        return bytes(bf)
+
+    def _serve_conn(self, conn, addr):
+        try:
+            conn.settimeout(20)
+            hi = _bt_exact(conn, 68)
+            if hi[28:48] != self.infohash:
+                return
+            res = bytearray(8)
+            res[5] |= 0x10
+            pid = b'-OK0001-' + ('%012d' % random.randint(0, 10**12)).encode()
+            conn.sendall(b'\x13BitTorrent protocol' + bytes(res) + self.infohash + pid)
+            if hi[25] & 0x10:
+                self._send_ext(conn, len(self.info_raw) if self.info_raw else 0)
+            if getattr(self, 'n_pieces', 0):
+                conn.sendall(_bt_msg(conn, 5, self._bitfield()))
+            while not self._stop:
+                mid, payload = _bt_read(conn, 20)
+                if mid is None:
+                    continue
+                if mid == 2:
+                    conn.sendall(_bt_msg(conn, 1))
+                elif mid == 6 and len(payload) >= 12:
+                    idx, begin, length = struct.unpack('>III', payload[:12])
+                    if idx in self.have and length <= 16384:
+                        try:
+                            data = self._read_piece(idx, self.piece_length(idx))
+                        except Exception:
+                            continue
+                        conn.sendall(_bt_msg(conn, 7, struct.pack('>II', idx, begin)
+                                             + data[begin:begin + length]))
+                elif mid == 20 and payload:
+                    if payload[0] == 0:
+                        self._handle_ext(conn, payload)
+                        remote = (self.ext.get(conn) or {}).get(b'm') or {}
+                        pid = remote.get(b'ut_pex')
+                        if pid and self.peers:
+                            compact = b''.join(
+                                socket.inet_aton(ip) + struct.pack('>H', prt)
+                                for ip, prt in self.peers[:20] if prt < 65536)
+                            if compact:
+                                conn.sendall(_bt_msg(conn, 20, bytes([pid]) + bencode(
+                                    {b'added': compact,
+                                     b'added.f': bytes([0]) * (len(compact) // 6)})))
+                    elif self.info_raw:
+                        try:
+                            d, _ = bdecode(payload[1:])
+                        except Exception:
+                            continue
+                        if d.get(b'msg_type') == 0:
+                            pi = int(d.get(b'piece', 0))
+                            chunk = self.info_raw[pi * 16384:(pi + 1) * 16384]
+                            resp = {b'msg_type': 1, b'piece': pi,
+                                    b'total_size': len(self.info_raw)}
+                            conn.sendall(_bt_msg(conn, 20, b'\x01' + bencode(resp) + chunk))
+        except Exception:
+            pass
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    # ---------- tracker ----------
+    def _announce_one(self, url):
+        q = urllib.parse.urlencode({
+            'info_hash': self.infohash,
+            'peer_id': self.peer_id,
+            'port': str(self.port),
+            'uploaded': '0',
+            'downloaded': str(self.done),
+            'left': str(max(0, self.total - self.done)),
+            'compact': '1',
+            'event': 'started',
+        })
+        sep = '&' if '?' in url else '?'
+        req = urllib.request.Request(url + sep + q,
+                                     headers={'User-Agent': 'okshareserver/0.1 BT'})
+        opener = (urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=self._ctx))
+            if self._ctx else urllib.request.build_opener())
+        resp = opener.open(req, timeout=self.timeout)
+        body = resp.read()
+        resp.close()
+        print('  tracker 返回 %d 字节' % len(body))
+        data, _ = bdecode(body)
+        out = []
+        if data.get(b'failure reason'):
+            raise BTError(data[b'failure reason'].decode('utf-8', 'replace'))
+        peers = data.get(b'peers', b'')
+        peers6 = data.get(b'peers6', b'')
+        if isinstance(peers6, bytes) and peers6:
+            out.extend(_unpack_peers6(peers6))
+        if isinstance(peers, bytes):
+            for i in range(0, len(peers) - 5, 6):
+                ip = socket.inet_ntoa(peers[i:i + 4])
+                port = struct.unpack('>H', peers[i + 4:i + 6])[0]
+                if 0 < port < 65536:
+                    out.append((ip, port))
+        elif isinstance(peers, list):
+            for p in peers:
+                ip = p.get(b'ip', b'').decode('utf-8', 'replace')
+                port = int(p.get(b'port', 0))
+                if ip and port:
+                    out.append((ip, port))
+        return out
+
+    def _announce_udp(self, url):
+        """BEP 15 UDP tracker。"""
+        pu = urllib.parse.urlparse(url)
+        host, port = pu.hostname, pu.port or 6969
+        try:
+            af = socket.getaddrinfo(host, port, 0, socket.SOCK_DGRAM)[0][0]
+        except OSError:
+            af = socket.AF_INET
+        self._init_udp()
+        owns_sock = True
+        if self.udp4 and af == socket.AF_INET:
+            sock = self.udp4.sock
+            owns_sock = False
+        else:
+            sock = socket.socket(af, socket.SOCK_DGRAM)
+        sock.settimeout(min(self.timeout, 6))
+        remove_raw = None
+        try:
+            from queue import Queue, Empty
+            tid = random.getrandbits(32)
+            raw_q = Queue()
+            if owns_sock is False:
+                def _raw_tracker(addr, data):
+                    if len(data) < 8:
+                        return False
+                    act, rtid = struct.unpack('>II', data[:8])
+                    if rtid == tid and act in (0, 1):
+                        raw_q.put((addr, data))
+                        return True
+                    return False
+                remove_raw = self.udp4.add_raw_listener(_raw_tracker)
+
+            def _recv_raw(timeout):
+                if remove_raw is not None:
+                    try:
+                        return raw_q.get(timeout=timeout)
+                    except Empty:
+                        raise socket.timeout
+                return sock.recvfrom(4096)
+
+            for _ in range(2):
+                sock.sendto(struct.pack('>QII', 0x41727101980, 0, tid), (host, port))
+                try:
+                    _, data = _recv_raw(min(self.timeout, 6))
+                    break
+                except socket.timeout:
+                    continue
+            else:
+                raise BTError('udp 连接超时')
+            act, rtid, cid = struct.unpack('>IIQ', data[:16])
+            if act != 0 or rtid != tid:
+                raise BTError('udp connect 响应异常')
+            pid = self.peer_id
+            left = max(0, self.total - self.done)
+            req = struct.pack('>QII20s20sQQQIIIiH', cid, 1, tid, self.infohash,
+                              pid, self.done, left, 0, 2, 0,
+                              random.getrandbits(32), -1, self.port)
+            sock.sendto(req, (host, port))
+            deadline = time.time() + self.timeout
+            while True:
+                _, data = _recv_raw(min(self.timeout, 6))
+                act, rtid, interval, leech, seed = struct.unpack('>IIIII', data[:20])
+                if act == 1 and rtid == tid:
+                    break
+                if time.time() > deadline:
+                    raise BTError('udp announce 超时')
+            out = []
+            body = data[20:]
+            for i in range(0, len(body) - 5, 6):
+                ip = socket.inet_ntoa(body[i:i + 4])
+                prt = struct.unpack('>H', body[i + 4:i + 6])[0]
+                if 0 < prt < 65536:
+                    out.append((ip, prt))
+            return out
+        finally:
+            if remove_raw:
+                remove_raw()
+            if owns_sock:
+                sock.close()
+
+    # ---------- WebSocket tracker ----------
+    @staticmethod
+    def _ws_send(sock, data):
+        ln = len(data)
+        if ln < 126:
+            head = struct.pack('>BB', 0x81, ln)
+        elif ln < 65536:
+            head = struct.pack('>BBH', 0x81, 126, ln)
+        else:
+            head = struct.pack('>BBQ', 0x81, 127, ln)
+        sock.sendall(head + data)
+
+    @staticmethod
+    def _ws_recv(sock):
+        while True:
+            h = _bt_exact(sock, 2)
+            op = h[0] & 0x0f
+            ln = h[1] & 0x7f
+            if ln == 126:
+                ln = struct.unpack('>H', _bt_exact(sock, 2))[0]
+            elif ln == 127:
+                ln = struct.unpack('>Q', _bt_exact(sock, 8))[0]
+            masked = h[1] & 0x80
+            mask = _bt_exact(sock, 4) if masked else b''
+            body = _bt_exact(sock, ln)
+            if masked:
+                body = bytes(b ^ mask[i % 4] for i, b in enumerate(body))
+            if op == 8:
+                raise BTError('WS 连接被关闭')
+            if op in (1, 2):
+                return body
+
+    def _ws_announce(self, url):
+        pu = urllib.parse.urlparse(url)
+        host = pu.hostname
+        port = pu.port or (443 if pu.scheme == 'wss' else 80)
+        path = (pu.path or '/') + ('?' + pu.query if pu.query else '')
+        raw = socket.create_connection((host, port), max(3, min(self.timeout, 10)))
+        raw.settimeout(self.timeout)
+        if pu.scheme == 'wss':
+            ctx = self._ctx or ssl.create_default_context()
+            raw = ctx.wrap_socket(raw, server_hostname=host)
+        key = base64.b64encode(os.urandom(16)).decode()
+        req = ('GET %s HTTP/1.1\r\nHost: %s:%d\r\nUpgrade: websocket\r\n'
+               'Connection: Upgrade\r\nSec-WebSocket-Key: %s\r\n'
+               'Sec-WebSocket-Version: 13\r\nOrigin: http://%s\r\n\r\n'
+               % (path, host, port, key, host))
+        raw.sendall(req.encode())
+        head = b''
+        while b'\r\n\r\n' not in head:
+            chunk = raw.recv(4096)
+            if not chunk:
+                raise BTError('WS 握手失败')
+            head += chunk
+        if b' 101 ' not in head.split(b'\r\n')[0]:
+            raise BTError('WS 握手被拒绝')
+        msg = {
+            'action': 'announce',
+            'info_hash': urllib.parse.quote(self.infohash, safe=''),
+            'peer_id': urllib.parse.quote(self.peer_id, safe=''),
+            'port': self.port,
+            'uploaded': 0,
+            'downloaded': int(self.done),
+            'left': max(0, int(self.total - self.done)),
+            'compact': 1,
+            'event': 'started',
+        }
+        import json as _json
+        self._ws_send(raw, _json.dumps(msg).encode())
+        doc = _json.loads(self._ws_recv(raw).decode('utf-8', 'replace'))
+        if doc.get('failure reason'):
+            raise BTError(doc['failure reason'])
+        out = []
+        peers = doc.get('peers') or ''
+        if isinstance(peers, str):
+            for p in _unpack_peers(peers.encode('latin-1', 'ignore')):
+                out.append(p)
+        elif isinstance(peers, list):
+            for p in peers:
+                if p.get('ip') and p.get('port'):
+                    out.append((p['ip'], int(p['port'])))
+        raw.close()
+        return out
+
+    def announce(self):
+        peers = []
+        for url in self.announce_urls[:6]:
+            try:
+                if url.startswith('udp://'):
+                    got = self._announce_udp(url)
+                elif url.startswith('ws'):
+                    got = self._ws_announce(url)
+                else:
+                    got = self._announce_one(url)
+            except Exception as e:
+                print('  tracker 失败: %s' % e)
+                continue
+            print('  %s → %d 个 peer' % (url.split('/')[2] if '//' in url else url, len(got)))
+            peers.extend(got)
+        seen, uniq = set(), []
+        for p in peers:
+            if p not in seen:
+                seen.add(p)
+                uniq.append(p)
+        return uniq
+
+    # ---------- webseed ----------
+    def webseeds(self):
+        ul = self.meta.get(b'url-list')
+        if not ul:
+            return []
+        if isinstance(ul, bytes):
+            ul = [ul]
+        out = []
+        for x in ul:
+            base = (x.decode('utf-8', 'replace') if isinstance(x, bytes) else x).rstrip('/')
+            if len(ul) > 1 and len(self.files) == len(ul):
+                out.append(base)          # 每文件一条 URL
+            elif base.rstrip('/').rsplit('/', 1)[-1] == self.name:
+                out.append(base)          # url-list 已指到文件本身
+            else:
+                out.append(base + '/' + urllib.parse.quote(self.name))
+        return out
+
+    # ---------- 写盘 ----------
+    def prepare(self):
+        os.makedirs(self.out_dir, exist_ok=True)
+        for rel, foff, flen in self.files:
+            path = os.path.join(self.out_dir, rel)
+            d = os.path.dirname(path)
+            if d:
+                os.makedirs(d, exist_ok=True)
+            if not os.path.exists(path):
+                with open(path, 'wb') as f:
+                    f.truncate(flen)
+            elif os.path.getsize(path) > flen:
+                with open(path, 'r+b') as f:
+                    f.truncate(flen)
+
+    def _read_piece(self, idx, length):
+        a = idx * self.piece_len
+        b = a + length
+        buf = bytearray(length)
+        for rel, foff, flen in self.files:
+            s0, s1 = max(a, foff), min(b, foff + flen)
+            if s0 < s1:
+                with open(os.path.join(self.out_dir, rel), 'rb') as f:
+                    f.seek(s0 - foff)
+                    buf[s0 - a:s1 - a] = f.read(s1 - s0)
+        return bytes(buf)
+
+    def _write_piece(self, idx, data):
+        a = idx * self.piece_len
+        b = a + len(data)
+        for rel, foff, flen in self.files:
+            s0, s1 = max(a, foff), min(b, foff + flen)
+            if s0 < s1:
+                with open(os.path.join(self.out_dir, rel), 'r+b') as f:
+                    f.seek(s0 - foff)
+                    f.write(data[s0 - a:s1 - a])
+
+    # ---------- 取 piece ----------
+    def _next_peer(self):
+        import time
+        with self.lock:
+            alive = [p for p in self.peers if p not in self.dead]
+            if not alive:
+                now = time.time()
+                if self.peers and now - self._dead_reset > 8:
+                    self._dead_reset = now
+                    self.dead.clear()
+                    self.pfail.clear()
+                    alive = list(self.peers)
+                    if self.verbose:
+                        print('  重置失效 peer 列表，共 %d 个' % len(alive))
+                else:
+                    return None
+            self._rr += 1
+            return alive[self._rr % len(alive)]
+
+    def _peer_fail(self, peer):
+        if peer is None:
+            return
+        with self.lock:
+            self.pfail[peer] = self.pfail.get(peer, 0) + 1
+            if self.pfail[peer] >= 3:
+                self.dead.add(peer)
+
+    def _connect_peer(self, peer, timeout):
+        """建连接：握手 + 扩展握手 + interested，等到 unchoke 返回 socket。"""
+        sock, remote_ext = self._peer_handshake(peer, timeout)
+        try:
+            if remote_ext:
+                self._send_ext(sock, len(self.info_raw) if self.info_raw else 0)
+                self.ext[sock] = {}
+            sock.sendall(_bt_msg(sock, 2))              # interested
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                mid, payload = _bt_read(sock, max(1, deadline - time.time()))
+                if mid is None:
+                    continue
+                if mid == 20:
+                    self._handle_ext(sock, payload)
+                    continue
+                if mid in (4, 5, 9):
+                    continue
+                if mid == 1:
+                    return sock
+                if mid == 0:
+                    raise BTError('被 choke')
+            raise BTError('等待 unchoke 超时')
+        except Exception:
+            try:
+                sock.close()
+            except Exception:
+                pass
+            raise
+
+    def _peer_piece(self, sock, idx, length, timeout, window=8):
+        """在已 unchoke 的连接上拉一个完整分片（按 16KB 块流水请求）。"""
+        got = {}                       # begin -> data
+        pending = {}                   # begin -> 请求的块长度
+        remain = list(range(0, length, 16384))
+        while True:
+            while remain and len(pending) < window:
+                st = remain.pop(0)
+                size = min(16384, length - st)
+                sock.sendall(_bt_msg(sock, 6, struct.pack('>III', idx, st, size)))
+                pending[st] = size
+            if not pending:
+                break
+            mid, payload = _bt_read(sock, timeout)
+            if mid is None:
+                continue
+            if mid == 20:
+                self._handle_ext(sock, payload)
+                continue
+            if mid == 0:
+                raise BTError('被 choke')
+            if mid in (1, 4, 5, 9):
+                continue
+            if mid != 7 or len(payload) < 8:
+                continue
+            begin = struct.unpack('>I', payload[4:8])[0]
+            size = pending.pop(begin, None)
+            rest = payload[8:]
+            if size is None:
+                continue               # 没请求过的块，丢掉
+            if len(rest) == size:
+                data = rest            # 无长度字段（Transmission 2.94）
+            elif len(rest) == size + 4:
+                data = rest[4:]        # 标准 12 字节头
+            elif len(rest) > size:
+                data = rest[-size:]
+            else:
+                continue               # 短块，等重发
+            got[begin] = data
+        if not got:
+            raise BTError('piece 没有收到任何块')
+        miss = [b for b in range(0, length, 16384) if b not in got]
+        if miss:
+            raise BTError('分片 %d 缺 %d 块' % (idx, len(miss)))
+        buf = bytearray(length)
+        for b, d in got.items():
+            buf[b:b + len(d)] = d
+        return bytes(buf)
+
+    def _webseed_piece(self, base, idx, length):
+        off = idx * self.piece_len
+        req = urllib.request.Request(base,
+                                     headers={'Range': 'bytes=%d-%d' % (off, off + length - 1),
+                                              'User-Agent': 'okshareserver/0.1 BT'})
+        opener = (urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=self._ctx))
+            if self._ctx else urllib.request.build_opener())
+        resp = opener.open(req, timeout=self.timeout)
+        status = getattr(resp, 'status', 200)
+        data = resp.read()
+        resp.close()
+        if len(data) > length:
+            if status == 206:
+                return data
+            # 服务器忽略 Range 时直接切出需要的片段
+            return data[off:off + length]
+        return data
+
+    # ---------- DHT ----------
+    def _init_udp(self):
+        if self.udp4 is not None:
+            return
+        try:
+            self.udp4 = UdpTransport(4, self.port, self.iface, self.verbose)
+            self.udp4.stun(self.stun_server)
+        except Exception:
+            self.udp4 = None
+        try:
+            self.udp6 = UdpTransport(6, 0, self.iface, self.verbose)
+            if self.udp4 and self.udp4.mapped_ip:
+                self.udp6.mapped_ip, self.udp6.mapped_port = (
+                    self.udp4.mapped_ip, self.udp4.mapped_port)
+        except Exception:
+            self.udp6 = None
+
+    def _start_dht(self):
+        self._init_udp()
+        if not isinstance(self.dht, list):
+            self.dht = []
+            for fam in (4, 6):
+                transport = self.udp4 if fam == 4 else self.udp6
+                try:
+                    self.dht.append(DHTNode(bt_port=self.port, verbose=False,
+                                            family=fam, transport=transport))
+                except Exception:
+                    pass
+        return self.dht
+
+    def _dht_discover(self):
+        peers = []
+        nodes = self._start_dht()
+        if len(nodes) == 2:
+            try:
+                if nodes[0].bootstrap() and nodes[0].extra6:
+                    n = nodes[1].seed_nodes(nodes[0].extra6)
+                    if self.verbose:
+                        print('  DHTv6 从 v4 节点拿到 %d 个 v6 节点' % n)
+            except Exception:
+                pass
+        for node in nodes:
+            try:
+                if not node.bootstrap():
+                    if self.verbose:
+                        print('  DHT%s bootstrap 无响应，跳过'
+                              % ('' if node.family == 4 else 'v6'))
+                    continue
+                got, tokens = node.get_peers(self.infohash, timeout=min(30, self.timeout))
+                node.announce(self.infohash, tokens)
+                peers.extend(got)
+                if self.verbose:
+                    print('  DHT%s 找到 peer %d 个'
+                          % ('' if node.family == 4 else 'v6', len(got)))
+            except Exception as e:
+                if self.verbose:
+                    print('  DHT 失败: %s' % e)
+        return sorted(set(peers))
+
+    # ---------- 主流程 ----------
+    def download(self):
+        if self.magnet:
+            self._fetch_metadata()
+        self.prepare()
+        skip = 0
+        self.have = set()
+        if self.resume:
+            for idx in range(self.n_pieces):
+                ln = self.piece_length(idx)
+                try:
+                    ok = hashlib.sha1(self._read_piece(idx, ln)).digest() == self.pieces[idx]
+                except Exception:
+                    ok = False
+                if ok:
+                    with self.lock:
+                        self.done += ln
+                    self.have.add(idx)
+                    skip += 1
+            if skip:
+                print('  已有 %d/%d 个分片完整，跳过' % (skip, self.n_pieces))
+        self.queue = collections.deque(
+            i for i in range(self.n_pieces) if i not in self.have)
+
+        print('torrent: %s' % self.name)
+        print('  总大小 %s  分片 %d × %s' % (
+            _human(self.total), self.n_pieces, _human(self.piece_len)))
+        print('  infohash %s' % self.infohash.hex())
+        self.start_serve()
+        self.peers = self.announce() if self.announce_urls else []
+        if self.use_dht:
+            self.peers.extend(self._dht_discover())
+        for p in self.peers_extra:
+            if p not in self.peers:
+                self.peers.append(p)
+        try:
+            self.lsd = LSD(self.port, self.infohash.hex(), self.verbose)
+            if self.lsd.start(self._add_peer):
+                pass
+        except Exception as e:
+            if self.verbose:
+                print('  LSD 启动失败: %s' % e)
+        seen = set()
+        uniq = []
+        for p in self.peers:
+            if p not in seen:
+                seen.add(p)
+                uniq.append(p)
+        self.peers = uniq
+        if self.peers_extra:
+            print('  手动 peer: %s' % ', '.join('%s:%d' % p for p in self.peers_extra))
+        self.seeds = self.webseeds()
+        peers, seeds = self.peers, self.seeds
+        if self.limit_pieces:
+            self.queue = collections.deque(range(min(self.limit_pieces, self.n_pieces)))
+        if seeds:
+            print('  webseed %d 个: %s' % (len(seeds), seeds[0]))
+        if self.verbose and self.peers:
+            print('  peer 列表: %s' % ', '.join('%s:%d' % p for p in self.peers[:8]))
+        if not peers and not seeds and self.lsd:
+            wait_until = time.time() + 10
+            while time.time() < wait_until and not self.peers:
+                time.sleep(0.5)
+            if self.peers:
+                if self.verbose:
+                    print('  LSD 找到 peer %d 个' % len(self.peers))
+            peers, seeds = self.peers, self.seeds
+        if not peers and not seeds:
+            raise BTError('没有可用 peer，也没有 webseed')
+        if self.verbose:
+            print('  启动 %d 个下载线程' % self.threads)
+
+        t0 = time.time()
+        stop_prog = threading.Event()
+
+        def progress():
+            while not stop_prog.is_set():
+                time.sleep(0.3)
+                with self.lock:
+                    done = self.done
+                el = max(1e-6, time.time() - t0)
+                pct = 100.0 * done / self.total if self.total else 0
+                sys.stdout.write('\r  %5.1f%%  %s/%s  %s/s  peer %d  web %d  ' % (
+                    pct, _human(done), _human(self.total),
+                    _human(done / el), self.peer_hits, self.webseed_hits))
+                sys.stdout.flush()
+            sys.stdout.write('\n')
+
+        pt = threading.Thread(target=progress)
+        pt.daemon = True
+        pt.start()
+
+        def store(idx, data):
+            ln = self.piece_length(idx)
+            if hashlib.sha1(data).digest() != self.pieces[idx]:
+                self.bad_hash += 1
+                raise BTError('sha1 不符')
+            with self.wlock:
+                self._write_piece(idx, data)
+                if hashlib.sha1(self._read_piece(idx, ln)).digest() != self.pieces[idx]:
+                    raise BTError('写入后回读校验失败')
+            with self.lock:
+                self.done += ln
+
+        def worker():
+            sock, peer = None, None
+            while not self._stop:
+                with self.lock:
+                    if not self.queue:
+                        if sock:
+                            try:
+                                sock.close()
+                            except Exception:
+                                pass
+                        return
+                    idx = self.queue.popleft()
+                ln = self.piece_length(idx)
+                ok = False
+                for attempt in range(3):
+                    if ok:
+                        break
+                    if sock is None:
+                        peer = self._next_peer()
+                        if peer is not None:
+                            try:
+                                sock = self._connect_peer(peer, self.timeout)
+                            except Exception as e:
+                                self.errors.append('连接 %s:%d 失败: %s' % (peer[0], peer[1], e))
+                                if self.verbose:
+                                    print('  [debug] 连接 %s:%d 失败: %r' % (peer[0], peer[1], e))
+                                if os.environ.get('OKWDEBUG'):
+                                    print('\n[dbg] connect %s:%d %r' % (peer[0], peer[1], e))
+                                self._peer_fail(peer)
+                                sock, peer = None, None
+                    if sock is not None:
+                        try:
+                            data = self._peer_piece(sock, idx, ln, min(self.timeout, 15))
+                            store(idx, data)
+                            with self.lock:
+                                self.peer_hits += 1
+                                self.pfail.pop(peer, None)
+                            ok = True
+                            continue
+                        except Exception as e:
+                            self.errors.append('peer %s:%d: %s' % (peer[0], peer[1], e))
+                            if self.verbose:
+                                print('  [debug] peer %s:%d: %r' % (peer[0], peer[1], e))
+                            if os.environ.get('OKWDEBUG'):
+                                print('\n[dbg] piece %s:%d %r' % (peer[0], peer[1], e))
+                            try:
+                                sock.close()
+                            except Exception:
+                                pass
+                            sock, peer = None, None
+                            self._peer_fail(peer)
+                    for base in self.seeds:
+                        try:
+                            data = self._webseed_piece(base, idx, ln)
+                            store(idx, data)
+                            with self.lock:
+                                self.webseed_hits += 1
+                            ok = True
+                            break
+                        except Exception as e:
+                            self.errors.append('webseed: %s' % e)
+                    if not ok:
+                        time.sleep(0.5 if sock is not None else 2)
+                if not ok:
+                    with self.lock:
+                        self.queue.append(idx)
+
+        try:
+            ts = [threading.Thread(target=worker) for _ in range(self.threads)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+        finally:
+            stop_prog.set()
+            time.sleep(0.4)
+
+        if self.queue:
+            print('  失败样例: %s' % (self.errors[:3],))
+            raise BTError('还有 %d 个分片没下完' % len(self.queue))
+        self.bad_ok = True
+        print('完成 %s，保存到 %s' % (self.name, os.path.abspath(self.out_dir)))
+        if self.seed_secs:
+            print('  继续做种 %d 秒（端口 %d）…' % (self.seed_secs, self.port))
+            end = time.time() + self.seed_secs
+            try:
+                while time.time() < end:
+                    time.sleep(1)
+            except KeyboardInterrupt:
+                pass
+        self._stop = True
+        try:
+            self._serve_sock.close()
+        except Exception:
+            pass
+        if self.lsd:
+            self.lsd.close()
+        for node in self.dht:
+            try:
+                node.close()
+            except Exception:
+                pass
+        if self.udp4:
+            self.udp4.close()
+        if self.udp6:
+            self.udp6.close()
+        return self.out_dir
+
+# =========================================================
+# okshareserver 服务层
+# =========================================================
+
+DEFAULT_SHARE_DIR = '/Home/upload'
+BT_PIECE_LEN = 256 * 1024
+
+
+def _safe_rel(path, root):
+    rel = os.path.relpath(path, root)
+    if rel.startswith('..') or os.path.isabs(rel):
+        raise ValueError('路径越界: %s' % path)
+    return rel
+
+
+def collect_files(root):
+    if os.path.isfile(root):
+        return [(root, os.path.basename(root), os.path.getsize(root))]
+    out = []
+    for dirpath, _, files in os.walk(root):
+        for fn in sorted(files):
+            p = os.path.join(dirpath, fn)
+            if not os.path.isfile(p):
+                continue
+            out.append((p, _safe_rel(p, root), os.path.getsize(p)))
+    return sorted(out, key=lambda x: x[1])
+
+
+def gen_torrent(source, announce=None, piece_len=BT_PIECE_LEN, out_dir=None):
+    """为文件或目录生成 .torrent，返回 (torrent 路径, 元数据 dict)。"""
+    if not os.path.exists(source):
+        raise FileNotFoundError(source)
+    files = collect_files(source)
+    if not files:
+        raise ValueError('没有可共享文件: %s' % source)
+    top = os.path.basename(os.path.normpath(source))
+    if len(files) == 1 and os.path.isfile(source):
+        info = {
+            b'name': top.encode('utf-8', 'replace'),
+            b'piece length': piece_len,
+            b'length': files[0][2],
+        }
+    else:
+        info = {
+            b'name': top.encode('utf-8', 'replace'),
+            b'piece length': piece_len,
+            b'files': [{
+                b'path': [x.encode('utf-8', 'replace') for x in rel.split(os.sep)],
+                b'length': size,
+            } for _, rel, size in files],
+        }
+    pieces = []
+    # 顺序读取并按 piece 切分哈希
+    hasher = hashlib.sha1()
+    remain = piece_len
+    for path, _, size in files:
+        with open(path, 'rb') as rf:
+            while True:
+                data = rf.read(remain)
+                if not data:
+                    break
+                hasher.update(data)
+                remain -= len(data)
+                if remain == 0:
+                    pieces.append(hasher.digest())
+                    hasher = hashlib.sha1()
+                    remain = piece_len
+    if remain != piece_len:
+        pieces.append(hasher.digest())
+    info[b'pieces'] = b''.join(pieces)
+    meta = {b'info': info}
+    if announce:
+        urls = [u.strip() for u in announce.split(',') if u.strip()]
+        if urls:
+            meta[b'announce'] = urls[0].encode()
+            meta[b'announce-list'] = [[u.encode() for u in urls]]
+    out_dir = out_dir or os.path.dirname(os.path.abspath(source))
+    os.makedirs(out_dir, exist_ok=True)
+    out_path = os.path.join(out_dir, top + '.torrent')
+    with open(out_path, 'wb') as wf:
+        wf.write(bencode(meta))
+    return out_path, meta
+
+
+def ed2k_link(path):
+    h_hex, size, _ = ed2k_hash_file(path)
+    name = os.path.basename(path)
+    return 'ed2k://|file|%s|%d|%s|/' % (name, size, h_hex)
+
+
+def magnet_link(meta):
+    info = meta[b'info']
+    ih = hashlib.sha1(bencode(info)).hexdigest()
+    name = info.get(b'name', b'').decode('utf-8', 'replace')
+    tr = []
+    if meta.get(b'announce'):
+        tr.append(meta[b'announce'].decode())
+    q = [('xt', 'urn:btih:' + ih), ('dn', name)]
+    for u in tr:
+        q.append(('tr', u))
+    return 'magnet:?' + urllib.parse.urlencode(q)
+
+
+class BTSeeder:
+    """把已有 torrent 挂到共享目录，长期上传，不主动下载。"""
+
+    def __init__(self, torrent_path, share_dir, port=6881, use_dht=True,
+                 verbose=True, iface=None, stun_server=None, punch=True,
+                 announce=None):
+        self.client = BTClient(torrent_path, out_dir=share_dir, port=port,
+                               use_dht=use_dht, verbose=verbose,
+                               iface=iface, stun_server=stun_server, punch=punch)
+        if announce:
+            urls = [u.strip() for u in announce.split(',') if u.strip()]
+            if urls:
+                self.client.announce_urls = urls
+        self.torrent_path = torrent_path
+        self.share_dir = share_dir
+        self.missing = []
+        self.ready = False
+
+    def verify(self):
+        c = self.client
+        for rel, _, flen in c.files:
+            p = os.path.join(self.share_dir, rel)
+            if not os.path.exists(p) or os.path.getsize(p) != flen:
+                self.missing.append(rel)
+        if self.missing:
+            return False
+        c.have = set(range(c.n_pieces))
+        c.done = c.total
+        self.ready = True
+        return True
+
+    def start(self):
+        if not self.ready and not self.verify():
+            return False
+        c = self.client
+        if not c.start_serve():
+            return False
+        try:
+            c.peers = c.announce() if c.announce_urls else []
+        except Exception as e:
+            if c.verbose:
+                print('  tracker 通告失败: %s' % e)
+        if c.use_dht:
+            c._start_dht()
+            for node in c.dht:
+                try:
+                    node.bootstrap()
+                    got, tokens = node.get_peers(c.infohash, timeout=15)
+                    node.announce(c.infohash, tokens, c.port)
+                except Exception as e:
+                    if c.verbose:
+                        print('  DHT 失败: %s' % e)
+        try:
+            c.lsd = LSD(c.port, c.infohash.hex(), c.verbose)
+            c.lsd.start(c._add_peer)
+        except Exception as e:
+            if c.verbose:
+                print('  LSD 启动失败: %s' % e)
+        return True
+
+    def reannounce(self):
+        c = self.client
+        try:
+            c.peers = c.announce() if c.announce_urls else []
+        except Exception as e:
+            if c.verbose:
+                print('  tracker 重通告失败: %s' % e)
+        if c.use_dht:
+            for node in c.dht:
+                try:
+                    got, tokens = node.get_peers(c.infohash, timeout=10)
+                    node.announce(c.infohash, tokens, c.port)
+                except Exception:
+                    pass
+
+    def close(self):
+        self.client._stop = True
+        if self.client.lsd:
+            self.client.lsd.close()
+        for node in self.client.dht:
+            try:
+                node.close()
+            except Exception:
+                pass
+        if self.client.udp4:
+            self.client.udp4.close()
+        if self.client.udp6:
+            self.client.udp6.close()
+        if self.client._serve_sock:
+            try:
+                self.client._serve_sock.close()
+            except Exception:
+                pass
+
+
+class ShareServer:
+    """同时管理 BT 种子做种与 eD2K/KAD 共享。"""
+
+    def __init__(self, share_dir=DEFAULT_SHARE_DIR, bt_port=6881,
+                 ed2k_port=4662, kad_port=4672, use_dht=True, use_kad=True,
+                 announce=None, iface=None, stun_server=None, punch=True,
+                 verbose=True):
+        self.share_dir = share_dir
+        self.bt_port = bt_port
+        self.ed2k_port = ed2k_port
+        self.kad_port = kad_port
+        self.use_dht = use_dht
+        self.use_kad = use_kad
+        self.announce = announce
+        self.iface = iface
+        self.stun_server = stun_server
+        self.punch = punch
+        self.verbose = verbose
+        self.seeders = []
+        self.ed_server = None
+        self.kad = None
+        self._stop = False
+
+    def load_torrents(self):
+        if not os.path.isdir(self.share_dir):
+            os.makedirs(self.share_dir, exist_ok=True)
+        for dirpath, _, files in os.walk(self.share_dir):
+            for fn in sorted(files):
+                if not fn.lower().endswith('.torrent'):
+                    continue
+                p = os.path.join(dirpath, fn)
+                try:
+                    seeder = BTSeeder(p, self.share_dir, port=self.bt_port,
+                                      use_dht=self.use_dht, verbose=self.verbose,
+                                      iface=self.iface, stun_server=self.stun_server,
+                                      punch=self.punch, announce=self.announce)
+                    if seeder.start():
+                        self.seeders.append(seeder)
+                        print('BT 做种: %s' % seeder.client.name)
+                    else:
+                        print('跳过 BT 种子（文件不完整）: %s' % fn)
+                except Exception as e:
+                    print('BT 种子加载失败 %s: %s' % (fn, e))
+
+    def load_ed2k(self):
+        catalog = {}
+        self.ed_server = EdShareServer(catalog, self.ed2k_port, None, self.verbose)
+        for p in ed2k_scan_share(self.share_dir, self.verbose):
+            if p.lower().endswith('.torrent'):
+                continue
+            self.ed_server.add_file(p)
+        if self.use_kad:
+            try:
+                self.kad = EdKadNode(self.ed_server.tcp_port, self.kad_port,
+                                      self.verbose)
+                self.kad.bootstrap()
+                for h, info in self.ed_server.catalog.items():
+                    self.kad.publish_source(h.hex(), info['name'], info['size'])
+            except Exception as e:
+                print('KAD 启动失败: %s' % e)
+        print('eD2K 共享 %d 个文件，TCP %d' % (
+            len(self.ed_server.catalog), self.ed_server.tcp_port))
+
+    def republish_ed2k(self):
+        if not self.kad or not self.ed_server:
+            return
+        for h, info in self.ed_server.catalog.items():
+            try:
+                self.kad.publish_source(h.hex(), info['name'], info['size'])
+            except Exception:
+                pass
+
+    def serve(self):
+        self.load_torrents()
+        self.load_ed2k()
+        last = time.time()
+        try:
+            while not self._stop:
+                time.sleep(10)
+                now = time.time()
+                if now - last >= 1800:
+                    for s in self.seeders:
+                        s.reannounce()
+                    self.republish_ed2k()
+                    last = now
+        except KeyboardInterrupt:
+            pass
+        self.close()
+
+    def close(self):
+        self._stop = True
+        for s in self.seeders:
+            s.close()
+        if self.ed_server:
+            self.ed_server.close()
+        if self.kad:
+            self.kad.close()
+
+
+def cmd_list(args):
+    root = args.dir
+    if not os.path.isdir(root):
+        print('目录不存在: %s' % root)
+        return 1
+    for p, rel, size in collect_files(root):
+        if p.lower().endswith('.torrent'):
+            continue
+        try:
+            print('%s	%s' % (ed2k_link(p), rel))
+        except Exception:
+            print(rel)
+    return 0
+
+
+def cmd_gen_torrent(args):
+    out, meta = gen_torrent(args.source, args.announce, args.piece_length,
+                            args.output)
+    print('种子: %s' % out)
+    print('磁力: %s' % magnet_link(meta))
+    return 0
+
+
+def cmd_gen_ed2k(args):
+    if not os.path.isfile(args.source):
+        print('文件不存在: %s' % args.source)
+        return 1
+    print(ed2k_link(args.source))
+    return 0
+
+
+def cmd_serve(args):
+    server = ShareServer(args.dir, bt_port=args.bt_port,
+                         ed2k_port=args.ed2k_port, kad_port=args.kad_port,
+                         use_dht=not args.no_dht, use_kad=not args.no_kad,
+                         announce=args.announce, iface=args.bind_iface,
+                         stun_server=args.stun_server, punch=not args.no_punch,
+                         verbose=args.verbose)
+    server.serve()
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description='BT/eD2K/KAD 长期共享做种服务')
+    sub = ap.add_subparsers(dest='command', required=True)
+
+    p = sub.add_parser('serve', help='启动长期做种服务')
+    p.add_argument('--dir', default=os.environ.get('SHARE_DIR', DEFAULT_SHARE_DIR),
+                   help='共享目录，默认 /Home/upload')
+    p.add_argument('--bt-port', type=int,
+                   default=int(os.environ.get('BT_PORT', 6881)),
+                   help='BT TCP 端口，默认 6881')
+    p.add_argument('--ed2k-port', type=int,
+                   default=int(os.environ.get('ED2K_PORT', 4662)),
+                   help='eD2K TCP 端口，默认 4662')
+    p.add_argument('--kad-port', type=int,
+                   default=int(os.environ.get('KAD_PORT', 4672)),
+                   help='KAD UDP 端口，默认 4672')
+    p.add_argument('--announce', default=os.environ.get('ANNOUNCE', ''),
+                   help='BT tracker 地址，逗号分隔')
+    p.add_argument('--bind-iface', default=os.environ.get('BIND_IFACE', ''),
+                   help='绑定出口网卡')
+    p.add_argument('--stun-server', default=os.environ.get('STUN_SERVER', ''),
+                   help='自定义 STUN 服务器 host:port，可逗号分隔')
+    p.add_argument('--no-dht', action='store_true',
+                   default=os.environ.get('NO_DHT', '') in ('1', 'yes', 'true'),
+                   help='禁用 BT DHT')
+    p.add_argument('--no-kad', action='store_true',
+                   default=os.environ.get('NO_KAD', '') in ('1', 'yes', 'true'),
+                   help='禁用 eMule KAD')
+    p.add_argument('--no-punch', action='store_true',
+                   default=os.environ.get('NO_PUNCH', '') in ('1', 'yes', 'true'),
+                   help='禁用 UDP 打洞探针')
+    p.add_argument('-v', '--verbose', action='store_true')
+    p.set_defaults(func=cmd_serve)
+
+    g = sub.add_parser('gen-torrent', help='生成 BT 种子')
+    g.add_argument('source', help='文件或目录')
+    g.add_argument('--announce', help='tracker 地址，逗号分隔')
+    g.add_argument('--piece-length', type=int, default=BT_PIECE_LEN, help='分片字节数')
+    g.add_argument('--output', help='种子输出目录')
+    g.set_defaults(func=cmd_gen_torrent)
+
+    e = sub.add_parser('gen-ed2k', help='生成电驴链接')
+    e.add_argument('source', help='本地文件')
+    e.set_defaults(func=cmd_gen_ed2k)
+
+    l = sub.add_parser('list', help='列出共享文件和电驴链接')
+    l.add_argument('--dir', default=os.environ.get('SHARE_DIR', DEFAULT_SHARE_DIR),
+                   help='共享目录')
+    l.set_defaults(func=cmd_list)
+
+    args = ap.parse_args()
+    return args.func(args)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

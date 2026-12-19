@@ -1,0 +1,15 @@
+[Unit]
+Description=okshareserver BT/eD2K/KAD long-term seeding service
+Documentation=man:okshareserver(1)
+After=network.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/okshareserver.conf
+ExecStart=/usr/bin/okshareserver serve
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -33,9 +33,9 @@ packaging/
 用法：`sh src/<工具>/packaging/build-deb.sh [版本号]`，然后 `dpkg -i deb/<工具>_<版本>_all.deb`。
 
 - 安装布局：可执行文件 `/usr/bin/<工具>`（`okwebip.py` 安装为 `okwebip`，去掉 `.py`）、man 手册 `/usr/share/man/man1/<工具>.1.gz`、文档 `/usr/share/doc/<工具>/`（README + copyright）。
-- 服务型工具：`okwsh`、`okautorun`、`okwebip` 安装后自动启用并启动；`okwebip` 的监听端口和后台前缀由 `/etc/okwebip.conf`（`IPR_PORT`、`IPR_ADMIN_PATH`，默认 3099 / address）配置；`okddns-noip6`、`okddns-oray`、`mousekey` 只安装 unit / init 脚本，不自动启用：前两者需先配置 `/etc/noip.cnf` 或 `/etc/okddns-oray-<域名>.cnf`，`mousekey` 需先执行 `mousekey passwd` 修改默认密码再启用 `mouseremote`。systemd 单元在 `/usr/lib/systemd/system/`，SysV 脚本在 `/etc/init.d/`（RPM 下 `/etc/rc.d/init.d/`）。
-- 配置文件（`/etc/okautorun`、`/etc/noip.cnf`、`/etc/okwsh/config.json`、`/etc/okwebip.conf`）登记为 conffile（RPM 用 `%config(noreplace)`），升级不覆盖用户修改。
-- 版本号：`okgnb` 1.5.0.c、`okrp` 0.8.2、`okwsh` 0.5.6，其余无版本字段的工具统一从 0.1.0 起。
+- 服务型工具：`okwsh`、`okautorun`、`okwebip`、`okshareserver` 安装后自动启用并启动；`okwebip` 的监听端口和后台前缀由 `/etc/okwebip.conf`（`IPR_PORT`、`IPR_ADMIN_PATH`，默认 3099 / address）配置；`okshareserver` 的共享目录和端口由 `/etc/okshareserver.conf` 配置；`okddns-noip6`、`okddns-oray`、`mousekey` 只安装 unit / init 脚本，不自动启用：前两者需先配置 `/etc/noip.cnf` 或 `/etc/okddns-oray-<域名>.cnf`，`mousekey` 需先执行 `mousekey passwd` 修改默认密码再启用 `mouseremote`。systemd 单元在 `/usr/lib/systemd/system/`，SysV 脚本在 `/etc/init.d/`（RPM 下 `/etc/rc.d/init.d/`）。
+- 配置文件（`/etc/okautorun`、`/etc/noip.cnf`、`/etc/okwsh/config.json`、`/etc/okwebip.conf`、`/etc/okshareserver.conf`）登记为 conffile（RPM 用 `%config(noreplace)`），升级不覆盖用户修改。
+- 版本号：`okgnb` 1.5.0.c、`okrp` 0.8.2、`okwsh` 0.5.6、`okshareserver` 0.1.0，其余无版本字段的工具统一从 0.1.0 起。
 - 已构建好的全架构 deb 直接放在仓库根 `deb/` 目录。
 
 ## 工具一览
@@ -55,6 +55,7 @@ packaging/
 | okautorun | bash | 通用开机自启：执行 `/etc/okautorun` 中的命令 |
 | okgit | bash | 一键提交并推送，带凭据缓存 |
 | okwebview | python3 | SSH 下查看网页/登录：qt、pyqt、gtk、http 四后端自动选择 |
+| okshareserver | python3 | BT/DHT/eD2K/KAD 长期共享做种服务：扫描 `/Home/upload`，生成种子与电驴链接 |
 | okwsh | python3 | 单文件本机 WebShell：系统账号登录、多标签终端、文件面板、虚拟显示器图形视图 |
 | okqn | bash | 基于 qshell 的七牛云存储同步与静态索引生成 |
 | mousekey | python3 | 键盘模拟鼠标与手机浏览器远程控制 |
@@ -427,6 +428,20 @@ KAD/UDP：读取 nodes.dat 引导 Kad2 路由表，发送源查找请求并解�
 实测：真实 eMule peer 下 `eMule0.50a-Installer.exe`（3389035 字节），MD4 `3D366ED505B977FC61C9A6EE01E96329` 与链接一致；20MB/3 分片文件 hashset 全片校验通过；在 x86_64 Ubuntu 20.04 与 Loongnix mips64 / Python 3.7 两台机器上各自下完，sha256 完全相同（`28411261cb3f...c832`）；本地回传服务已用环回连接验证 HELLO、文件位图和 18432 字节块应答。
 
 已知限制：KAD 未实现混淆/加密握手、UDP key 校验和关键词搜索；共享没有积分、好友槽、排队优先级、上传限速和 AICH；eD2K 协议本身是 IPv4，IPv6 只在 BitTorrent/DHT 那条线支持；冷门文件可能全无源。
+
+#### okshareserver 共享做种服务
+
+```bash
+okshareserver serve                         # 扫描 /Home/upload 并长期做种
+okshareserver gen-torrent /Home/upload/a.iso
+okshareserver gen-torrent /Home/upload/dir --announce udp://tracker.example:6969
+okshareserver gen-ed2k /Home/upload/a.iso
+okshareserver list                          # 列出文件和电驴链接
+```
+
+服务把 okwebview 中的 BT/DHT/UDP tracker/LSD 与 eD2K/KAD/TCP 回传代码拆出，只保留共享做种链路：启动后校验已有种子文件，标记全部分片可上传；每 30 分钟重通告 tracker、DHT 和 KAD 源。配置文件为 `/etc/okshareserver.conf`，默认共享目录 `/Home/upload`；同时提供 systemd 单元和 `/etc/init.d/okshareserver` SysV 脚本。
+
+已知限制：BT 种子文件需要先放在共享目录并保证目录结构与种子一致；未实现 μTP/UDP peer 数据流，BT 上传连接仍走 TCP；KAD 与 eD2K 共享沿用 okwebview 的最小实现，不含积分、排队优先级、上传限速和加密握手。
 
 
 互通情况：已与 Transmission 2.94 实测互通（5MB/20 分片单文件种子，4 线程下载完成后整文件 SHA1 与源一致）。针对其回包省略 length 字段的情况做了自适应解析，并给每条连接分配独立 peer id 避免被对端按重复 ID 断开。
