@@ -22,7 +22,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-VERSION = '0.1.4'
+VERSION = '0.1.5'
 
 # ---------------- ED2K / eMule ----------------
 ED2K_TSIZE = 9728000
@@ -1430,12 +1430,12 @@ class UtpConnection:
         self.lock = threading.RLock()
         self.cond = threading.Condition(self.lock)
         if role == 'server':
-            self.send_id = (peer_conn_id + 1) & 0xffff
-            self.recv_id = peer_conn_id
+            self.send_id = peer_conn_id & 0xffff
+            self.recv_id = (peer_conn_id + 1) & 0xffff
             self.seq = random.randint(1, 65535)
         else:
-            self.send_id = peer_conn_id
-            self.recv_id = (peer_conn_id + 1) & 0xffff
+            self.send_id = (peer_conn_id + 1) & 0xffff
+            self.recv_id = peer_conn_id & 0xffff
             self.seq = 1
         self.ack = peer_seq
         self.expected = (peer_seq + 1) & 0xffff
@@ -1455,11 +1455,12 @@ class UtpConnection:
         self.seq = (self.seq + 1) & 0xffff
         return self.seq
 
-    def _build(self, ptype, payload=b'', ack=None, seq=None):
+    def _build(self, ptype, payload=b'', ack=None, seq=None, conn_id=None):
         ack = self.ack if ack is None else ack
         seq = self.seq if seq is None else seq
+        cid = self.send_id if conn_id is None else conn_id
         head = struct.pack('>BBHIIIHH',
-                           (ptype << 4) | 1, 0, self.send_id,
+                           (ptype << 4) | 1, 0, cid,
                            self._now_us(), 0, 1048576, seq, ack)
         return head + payload
 
@@ -1515,6 +1516,9 @@ class UtpConnection:
             return
         if ptype == UTP_STATE:
             with self.lock:
+                if not self.established:
+                    self.ack = seq
+                    self.expected = (seq + 1) & 0xffff
                 self.established = True
                 for old in list(self.unacked):
                     if self._seq_le(old, ack):
@@ -1629,7 +1633,6 @@ class UtpListener:
         if ptype == UTP_SYN:
             conn = UtpConnection(self, addr, connid, seq, 'server', self.verbose)
             self.conns[conn.recv_id] = conn
-            self.conns[conn.send_id] = conn
             self.send_packet_state(conn)
             if self.on_conn:
                 threading.Thread(target=self.on_conn, args=(conn, addr),
@@ -1656,9 +1659,8 @@ class UtpListener:
 
     def detach(self, conn):
         for table in (self.conns, self.out_conns):
-            for key in (conn.recv_id, conn.send_id):
-                if table.get(key) is conn:
-                    table.pop(key, None)
+            if table.get(conn.recv_id) is conn:
+                table.pop(conn.recv_id, None)
 
     def connect(self, addr, timeout=5, span=16):
         if not addr or not addr[1] or ':' in addr[0]:
@@ -1668,14 +1670,13 @@ class UtpListener:
         conn = UtpConnection(self, addr, connid, 1, role='client',
                              verbose=self.verbose)
         self.out_conns[conn.recv_id] = conn
-        self.out_conns[conn.send_id] = conn
         ports = [target_port]
         for d in range(1, int(span) + 1):
             if target_port + d <= 65535:
                 ports.append(target_port + d)
             if target_port - d > 0:
                 ports.append(target_port - d)
-        syn = conn._build(UTP_SYN)
+        syn = conn._build(UTP_SYN, conn_id=conn.recv_id)
         deadline = time.time() + timeout
         try:
             while time.time() < deadline and not conn.established:
@@ -1695,7 +1696,7 @@ class UtpListener:
 
     def close(self):
         self.closed = True
-        for conn in list(self.conns.values()):
+        for conn in set(self.conns.values()) | set(self.out_conns.values()):
             try:
                 conn.close()
             except Exception:
@@ -3209,7 +3210,7 @@ class BTClient(object):
 
     def _start_dht(self):
         self._init_udp()
-        if not isinstance(self.dht, list):
+        if not self.dht:
             self.dht = []
             for fam in (4, 6):
                 transport = self.udp4 if fam == 4 else self.udp6

@@ -4506,7 +4506,7 @@ class BTClient(object):
 
     def _start_dht(self):
         self._init_udp()
-        if not isinstance(self.dht, list):
+        if not self.dht:
             self.dht = []
             for fam in (4, 6):
                 transport = self.udp4 if fam == 4 else self.udp6
