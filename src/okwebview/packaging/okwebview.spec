@@ -1,6 +1,6 @@
 # rpmbuild -ba src/okwebview/packaging/okwebview.spec
 Name:           okwebview
-Version:        0.4.0
+Version:        0.4.1
 Release:        1%{?dist}
 Summary:        SSH 下使用的轻量交互式网页/下载工具
 License:        MIT

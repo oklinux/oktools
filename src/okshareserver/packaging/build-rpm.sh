@@ -4,7 +4,7 @@
 set -e
 REPO=$(cd "$(dirname "$0")/../../.." && pwd)
 cd "$REPO"
-VER=${1:-0.1.5}
+VER=${1:-0.1.6}
 command -v rpmbuild >/dev/null || { echo "没装 rpmbuild（dnf install rpm-build）" >&2; exit 1; }
 
 TOP=$(mktemp -d)

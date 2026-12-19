@@ -22,7 +22,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-VERSION = '0.1.5'
+VERSION = '0.1.6'
 
 # ---------------- ED2K / eMule ----------------
 ED2K_TSIZE = 9728000
@@ -2622,10 +2622,7 @@ class BTClient(object):
                     print('  μTP/UDP 对端 %s:%d 已连接' % peer)
                 self._serve_conn(conn, conn.addr)
                 return
-            if not self.punch_enabled:
-                return
-            sock = socket.create_connection(peer, timeout=4)
-            self._serve_conn(sock, peer)
+            # 出站做种只走 μTP/UDP；NAT 环境下 TCP 回退只会白等超时。
         except Exception:
             pass
         finally:

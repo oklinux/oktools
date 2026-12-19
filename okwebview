@@ -2959,7 +2959,8 @@ def is_torrent(target):
 
 def run_bt(source, out_dir='.', threads=6, insecure=False, limit_pieces=0,
            peers_extra=None, use_dht=True, seed_secs=0,
-           iface=None, stun_server=None, punch=True, use_utp=True):
+           iface=None, stun_server=None, punch=True, use_utp=True,
+           allow_tcp=False):
     try:
         sys.stdout.reconfigure(line_buffering=True)
     except Exception:
@@ -2985,7 +2986,7 @@ def run_bt(source, out_dir='.', threads=6, insecure=False, limit_pieces=0,
                       peers_extra=peers_extra, use_dht=use_dht,
                       seed_secs=seed_secs, iface=iface,
                       stun_server=stun_server, punch=punch,
-                      use_utp=use_utp)
+                      use_utp=use_utp, allow_tcp=allow_tcp)
     client.download()
     return 0
 
@@ -3943,7 +3944,8 @@ class BTClient(object):
     def __init__(self, source, out_dir='.', threads=6, timeout=30,
                  limit_pieces=None, insecure=False, verbose=True, port=None,
                  peers_extra=None, resume=True, use_dht=True, seed_secs=0,
-                 iface=None, stun_server=None, punch=True, use_utp=True):
+                 iface=None, stun_server=None, punch=True, use_utp=True,
+                 allow_tcp=False):
         self.out_dir = out_dir
         self.threads = max(1, int(threads))
         self.timeout = timeout
@@ -3975,6 +3977,7 @@ class BTClient(object):
         self.stun_server = stun_server
         self.punch_enabled = punch
         self.use_utp = use_utp
+        self.allow_tcp = allow_tcp
         self.udp4 = None
         self.udp6 = None
         self.dht = []
@@ -4202,7 +4205,10 @@ class BTClient(object):
                 except Exception:
                     sock = None
         if sock is None:
-            sock = socket.create_connection(peer, max(3, min(timeout, 12)))
+            if not self.use_utp or self.allow_tcp:
+                sock = socket.create_connection(peer, max(3, min(timeout, 12)))
+            else:
+                raise BTError('μTP/UDP 连接失败（TCP 回退已关闭）')
         try:
             sock.settimeout(timeout)
             with self.lock:
@@ -5165,7 +5171,9 @@ def main():
     ap.add_argument('--no-dht', dest='no_dht', action='store_true',
                     help='禁用 DHT（默认开启，用 UDP 6881 附近的端口）')
     ap.add_argument('--no-utp', dest='no_utp', action='store_true',
-                    help='禁用 BT μTP/UDP 对等连接（默认优先 μTP，失败回退 TCP）')
+                    help='禁用 BT μTP/UDP 对等连接，只用 TCP')
+    ap.add_argument('--allow-tcp', dest='allow_tcp', action='store_true',
+                    help='μTP/UDP 建连失败时回退 TCP（默认不回退）')
     ap.add_argument('--bt-seed', type=int, default=0,
                     help='下载完成后继续做种 N 秒')
     ap.add_argument('--bind-iface', help='BT/UDP 穿透层绑定指定出口网卡')
@@ -5211,7 +5219,8 @@ def main():
                               args.bt_seed, iface=args.bind_iface,
                               stun_server=args.stun_server,
                               punch=not args.no_punch,
-                              use_utp=not args.no_utp)
+                              use_utp=not args.no_utp,
+                              allow_tcp=args.allow_tcp)
             auth = tuple(args.auth.split(':', 1)) if args.auth else None
             Downloader(args.download, args.output, threads=args.threads,
                        insecure=args.insecure, auth=auth,
