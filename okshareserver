@@ -22,7 +22,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-VERSION = '0.1.2'
+VERSION = '0.1.3'
 
 # ---------------- ED2K / eMule ----------------
 ED2K_TSIZE = 9728000
@@ -1568,23 +1568,30 @@ class UtpConnection:
 
 
 class UtpListener:
-    """在 BT UDP 端口上接收 μTP 连接。"""
+    """在 BT UDP 端口上接收 μTP 连接，可复用 DHT 共用 UDP 端点。"""
 
-    def __init__(self, port, on_conn, verbose=False):
+    def __init__(self, port, on_conn, verbose=False, transport=None):
         self.on_conn = on_conn
         self.verbose = verbose
         self.conns = {}
         self.closed = False
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            self.sock.bind(('0.0.0.0', port))
-        except OSError:
-            self.sock.bind(('0.0.0.0', 0))
-        self.port = self.sock.getsockname()[1]
-        self.sock.settimeout(0.3)
-        self._thread = threading.Thread(target=self._loop, daemon=True)
-        self._thread.start()
+        self.transport = transport
+        if transport is not None:
+            self.sock = transport.sock
+            self.port = transport.port
+            self._owned_sock = False
+        else:
+            self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                self.sock.bind(('0.0.0.0', port))
+            except OSError:
+                self.sock.bind(('0.0.0.0', 0))
+            self.port = self.sock.getsockname()[1]
+            self.sock.settimeout(0.3)
+            self._owned_sock = True
+            self._thread = threading.Thread(target=self._loop, daemon=True)
+            self._thread.start()
 
     def sendto(self, data, addr):
         try:
@@ -1607,6 +1614,25 @@ class UtpListener:
             p += 2 + length
         return ptype, connid, seq, ack, data[p:]
 
+    def handle_raw(self, addr, data):
+        parsed = self._decode(data)
+        if not parsed:
+            return False
+        ptype, connid, seq, ack, payload = parsed
+        if ptype == UTP_SYN:
+            conn = UtpConnection(self, addr, connid, seq, 'server', self.verbose)
+            self.conns[conn.recv_id] = conn
+            self.send_packet_state(conn)
+            if self.on_conn:
+                threading.Thread(target=self.on_conn, args=(conn, addr),
+                                 daemon=True).start()
+            return True
+        conn = self.conns.get(connid)
+        if conn is None:
+            return False
+        conn.handle_packet(ptype, seq, ack, payload)
+        return True
+
     def _loop(self):
         while not self.closed:
             try:
@@ -1615,22 +1641,7 @@ class UtpListener:
                 continue
             except OSError:
                 return
-            parsed = self._decode(data)
-            if not parsed:
-                continue
-            ptype, connid, seq, ack, payload = parsed
-            if ptype == UTP_SYN:
-                conn = UtpConnection(self, addr, connid, seq, 'server', self.verbose)
-                self.conns[conn.recv_id] = conn
-                self.send_packet_state(conn)
-                if self.on_conn:
-                    threading.Thread(target=self.on_conn, args=(conn, addr),
-                                     daemon=True).start()
-                continue
-            conn = self.conns.get(connid)
-            if conn is None:
-                continue
-            conn.handle_packet(ptype, seq, ack, payload)
+            self.handle_raw(addr, data)
 
     def send_packet_state(self, conn):
         conn.send_packet(UTP_STATE, ack=conn.ack, seq=conn.seq)
@@ -1642,10 +1653,11 @@ class UtpListener:
                 conn.close()
             except Exception:
                 pass
-        try:
-            self.sock.close()
-        except OSError:
-            pass
+        if self._owned_sock:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
 
 
 # ------------------------------------------------------------
@@ -2237,6 +2249,7 @@ class BTClient(object):
         self.udp4 = None
         self.udp6 = None
         self.utp = None
+        self.utp_remove = None
         self.dht = []
         data = source
         if isinstance(source, str) and os.path.exists(source):
@@ -2559,7 +2572,12 @@ class BTClient(object):
         t.start()
         if self.use_utp:
             try:
-                self.utp = UtpListener(self.port, self._serve_conn, self.verbose)
+                self._init_udp()
+                self.utp = UtpListener(self.port, self._serve_conn, self.verbose,
+                                       transport=self.udp4)
+                if self.udp4 is not None:
+                    self.utp_remove = self.udp4.add_raw_listener(
+                        self.utp.handle_raw)
                 if self.verbose:
                     print('  μTP/UDP 监听 %d 端口' % self.utp.port)
             except Exception as e:
@@ -3322,6 +3340,11 @@ class BTClient(object):
         for node in self.dht:
             try:
                 node.close()
+            except Exception:
+                pass
+        if self.utp_remove:
+            try:
+                self.utp_remove()
             except Exception:
                 pass
         if self.udp4:

@@ -17,6 +17,8 @@ LOGFILE=/var/log/$NAME.log
 
 [ -r "$CONFIG" ] && . "$CONFIG"
 export SHARE_DIR BT_PORT ED2K_PORT KAD_PORT ANNOUNCE BIND_IFACE STUN_SERVER NO_DHT NO_KAD NO_PUNCH NO_UTP RESCAN_INTERVAL REANNOUNCE_INTERVAL
+PYTHONUNBUFFERED=1
+export PYTHONUNBUFFERED
 
 is_running() {
     [ -f "$PIDFILE" ] || return 1
@@ -31,7 +33,7 @@ do_start() {
     fi
     mkdir -p "$(dirname "$PIDFILE")" "$(dirname "$LOGFILE")" 2>/dev/null
     mkdir -p "${SHARE_DIR:-/Home/upload}" 2>/dev/null
-    setsid "$DAEMON" serve >>"$LOGFILE" 2>&1 &
+    PYTHONUNBUFFERED=1 setsid "$DAEMON" serve >>"$LOGFILE" 2>&1 &
     echo $! > "$PIDFILE"
     sleep 1
     if is_running; then

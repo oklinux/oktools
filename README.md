@@ -35,7 +35,7 @@ packaging/
 - 安装布局：可执行文件 `/usr/bin/<工具>`（`okwebip.py` 安装为 `okwebip`，去掉 `.py`）、man 手册 `/usr/share/man/man1/<工具>.1.gz`、文档 `/usr/share/doc/<工具>/`（README + copyright）。
 - 服务型工具：`okwsh`、`okautorun`、`okwebip`、`okshareserver` 安装后自动启用并启动；`okwebip` 的监听端口和后台前缀由 `/etc/okwebip.conf`（`IPR_PORT`、`IPR_ADMIN_PATH`，默认 3099 / address）配置；`okshareserver` 的共享目录和端口由 `/etc/okshareserver.conf` 配置；`okddns-noip6`、`okddns-oray`、`mousekey` 只安装 unit / init 脚本，不自动启用：前两者需先配置 `/etc/noip.cnf` 或 `/etc/okddns-oray-<域名>.cnf`，`mousekey` 需先执行 `mousekey passwd` 修改默认密码再启用 `mouseremote`。systemd 单元在 `/usr/lib/systemd/system/`，SysV 脚本在 `/etc/init.d/`（RPM 下 `/etc/rc.d/init.d/`）。
 - 配置文件（`/etc/okautorun`、`/etc/noip.cnf`、`/etc/okwsh/config.json`、`/etc/okwebip.conf`、`/etc/okshareserver.conf`）登记为 conffile（RPM 用 `%config(noreplace)`），升级不覆盖用户修改。
-- 版本号：`okgnb` 1.5.0.c、`okrp` 0.8.2、`okwsh` 0.5.6、`okshareserver` 0.1.2、`okpkg` 0.1.1，其余无版本字段的工具统一从 0.1.0 起。
+- 版本号：`okgnb` 1.5.0.c、`okrp` 0.8.2、`okwsh` 0.5.6、`okshareserver` 0.1.3、`okpkg` 0.1.1，其余无版本字段的工具统一从 0.1.0 起。
 - 已构建好的全架构 deb 直接放在仓库根 `deb/` 目录；`okpkg convert` 生成的 Slackware txz 放在 `slack/` 目录。
 
 ## 工具一览
@@ -410,7 +410,7 @@ SSH 下使用的轻量网页工具，按场景自动选择渲染后端。四个�
 
 IPv6：DHT 双栈（IPv4 `nodes` + IPv6 `nodes6`，`values` 按连接族解析，v6 引导走域名 AAAA，并会用 v4 节点返回的 `nodes6` 当种子节点）；对等连接、监听端口（双栈 `::` 监听，IPv4 映射可连）、HTTP tracker 的 `peers6`、UDP tracker 按域名解析结果选 IPv4/IPv6 均支持；手动 peer 写 `[2001:db8::1]:6881` 即可。
 
-已知限制：LSD 只有 IPv4 组播 239.192.152.143:6771（BEP 14 本身只有 IPv4 定义）；不做全量 DHT 爬虫；不做上传限速、不做选择性下载全部文件；WebSocket tracker 走纯文本 announce，未在真实服务上验证过；当前未实现 μTP/UDP peer 数据流，穿透层只负责共享 UDP 端点、STUN 映射、出口网卡绑定和打洞探针，peer 数据连接仍走 TCP。
+已知限制：LSD 只有 IPv4 组播 239.192.152.143:6771（BEP 14 本身只有 IPv4 定义）；不做全量 DHT 爬虫；不做上传限速、不做选择性下载全部文件；WebSocket tracker 走纯文本 announce，未在真实服务上验证过；μTP 为最小服务端实现，不含 SACK、LEDBAT、出站 μTP 和报文大小自适应。
 
 #### eD2K / 电驴（纯标准库，不依赖 aMule/eMule）
 
@@ -444,7 +444,7 @@ okshareserver status                        # 检查种子完整性、缺失文�
 
 服务把 okwebview 中的 BT/DHT/UDP tracker/LSD 与 eD2K/KAD/TCP 回传代码拆出，只保留共享做种链路：启动后校验已有种子文件，标记全部分片可上传；运行中按间隔重新扫描目录，新增的 BT 种子和 eD2K 文件无需重启即可加入共享；每 30 分钟重通告 tracker、DHT 和 KAD 源。BT 对等连接同时监听 TCP 和最小 μTP/UDP（BEP 29）：支持 SYN 握手、有序重组、基础 ACK 与超时重传，可用 `--no-utp` 关闭。配置文件为 `/etc/okshareserver.conf`，默认共享目录 `/Home/upload`；同时提供 systemd 单元和 `/etc/init.d/okshareserver` SysV 脚本。
 
-已知限制：BT 种子文件需要先放在共享目录并保证目录结构与种子一致；状态检查目前按文件存在和大小校验，不逐分片重算 SHA1；当前 μTP 只做服务端接收，未实现 Selective ACK 扩展、LEDBAT 延迟拥塞控制、出站 μTP 连接和报文大小自适应，真实客户端互通仍需现场复测；KAD 与 eD2K 共享沿用 okwebview 的最小实现，不含积分、排队优先级、上传限速和加密握手。
+已知限制：BT 种子文件需要先放在共享目录并保证目录结构与种子一致；状态检查目前按文件存在和大小校验，不逐分片重算 SHA1；μTP 只做服务端接收，未实现 Selective ACK 扩展、LEDBAT 延迟拥塞控制、出站 μTP 连接和报文大小自适应，真实客户端互通仍需现场复测；KAD 与 eD2K 共享沿用 okwebview 的最小实现，不含积分、排队优先级、上传限速和加密握手。
 
 
 互通情况：已与 Transmission 2.94 实测互通（5MB/20 分片单文件种子，4 线程下载完成后整文件 SHA1 与源一致）。针对其回包省略 length 字段的情况做了自适应解析，并给每条连接分配独立 peer id 避免被对端按重复 ID 断开。

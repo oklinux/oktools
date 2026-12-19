@@ -1,6 +1,6 @@
 # rpmbuild -ba src/okshareserver/packaging/okshareserver.spec
 Name:           okshareserver
-Version:        0.1.2
+Version:        0.1.3
 Release:        1%{?dist}
 Summary:        BT/eD2K/KAD long-term seeding server
 License:        MIT
