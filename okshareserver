@@ -22,7 +22,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-VERSION = '0.1.1'
+VERSION = '0.1.2'
 
 # ---------------- ED2K / eMule ----------------
 ED2K_TSIZE = 9728000
@@ -1407,6 +1407,247 @@ def _bt_read(sock, timeout):
     return body[0], body[1:]
 
 
+# ---------------- μTP（BEP 29 最小实现） ----------------
+UTP_DATA = 0
+UTP_FIN = 1
+UTP_STATE = 2
+UTP_RESET = 3
+UTP_SYN = 4
+UTP_MTU = 1300
+UTP_RETRY = 0.5
+
+
+class UtpConnection:
+    """最小 μTP 可靠字节流；只保证有序交付、ACK 和超时重传，不含 LEDBAT 拥塞控制。"""
+
+    def __init__(self, listener, addr, peer_conn_id, peer_seq, role='server',
+                 verbose=False):
+        self.listener = listener
+        self.addr = addr
+        self.verbose = verbose
+        self.closed = False
+        self.timeout = 20
+        self.lock = threading.RLock()
+        self.cond = threading.Condition(self.lock)
+        if role == 'server':
+            self.send_id = peer_conn_id
+            self.recv_id = (peer_conn_id + 1) & 0xffff
+            self.seq = random.randint(1, 65535)
+        else:
+            self.send_id = (peer_conn_id + 1) & 0xffff
+            self.recv_id = peer_conn_id
+            self.seq = 1
+        self.ack = peer_seq
+        self.expected = (peer_seq + 1) & 0xffff
+        self.recv_data = bytearray()
+        self.recv_pending = {}
+        self.unacked = {}
+        self.last_seen = time.time()
+        self._sender = threading.Thread(target=self._sender_loop, daemon=True)
+        self._sender.start()
+
+    @staticmethod
+    def _now_us():
+        return int(time.time() * 1000000) & 0xffffffff
+
+    def _next_seq(self):
+        self.seq = (self.seq + 1) & 0xffff
+        return self.seq
+
+    def _build(self, ptype, payload=b'', ack=None, seq=None):
+        ack = self.ack if ack is None else ack
+        seq = self.seq if seq is None else seq
+        head = struct.pack('>BBHIIIHH',
+                           (ptype << 4) | 1, 0, self.send_id,
+                           self._now_us(), 0, 1048576, seq, ack)
+        return head + payload
+
+    def send_packet(self, ptype, payload=b'', ack=None, seq=None):
+        self.listener.sendto(self._build(ptype, payload, ack, seq), self.addr)
+
+    def _next_seq_and_send(self, payload):
+        seq = self._next_seq()
+        packet = self._build(UTP_DATA, payload, seq=seq)
+        self.unacked[seq] = [packet, time.time()]
+        self.listener.sendto(packet, self.addr)
+        return seq
+
+    def enqueue_data(self, data):
+        with self.lock:
+            if self.closed:
+                raise BTError('uTP 连接已关闭')
+            for i in range(0, len(data), UTP_MTU):
+                self._next_seq_and_send(data[i:i + UTP_MTU])
+
+    def sendall(self, data):
+        if not data:
+            return
+        self.enqueue_data(data)
+
+    def recv(self, n):
+        n = max(1, int(n))
+        deadline = time.time() + self.timeout
+        with self.lock:
+            while not self.recv_data and not self.closed:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    raise BTError('uTP 接收超时')
+                self.cond.wait(remaining)
+            if not self.recv_data:
+                return b''
+            out = bytes(self.recv_data[:n])
+            del self.recv_data[:n]
+            return out
+
+    def settimeout(self, timeout):
+        self.timeout = max(1, float(timeout))
+
+    def peername(self):
+        return self.addr
+
+    def handle_packet(self, ptype, seq, ack, payload):
+        self.last_seen = time.time()
+        if ptype in (UTP_FIN, UTP_RESET):
+            self.close()
+            return
+        if ptype == UTP_STATE:
+            with self.lock:
+                for old in list(self.unacked):
+                    if self._seq_le(old, ack):
+                        self.unacked.pop(old, None)
+                self.cond.notify_all()
+            return
+        if ptype != UTP_DATA:
+            return
+        with self.lock:
+            if seq == self.expected:
+                self.recv_data += payload
+                self.expected = (self.expected + 1) & 0xffff
+                while self.expected in self.recv_pending:
+                    p_data = self.recv_pending.pop(self.expected)
+                    self.recv_data += p_data
+                    self.expected = (self.expected + 1) & 0xffff
+            elif seq not in self.recv_pending:
+                self.recv_pending[seq] = payload
+            self.ack = seq
+            self.cond.notify_all()
+        self.send_packet(UTP_STATE, ack=seq)
+
+    @staticmethod
+    def _seq_le(a, b):
+        # 忽略 16 位回绕，做种短连接足够使用。
+        return (a - b) & 0xffff <= 32768
+
+    def _sender_loop(self):
+        while not self.closed:
+            now = time.time()
+            resent = []
+            with self.lock:
+                for seq, item in list(self.unacked.items()):
+                    if now - item[1] >= UTP_RETRY:
+                        item[1] = now
+                        resent.append(item[0])
+            for seq in resent:
+                with self.lock:
+                    item = self.unacked.get(seq)
+                if item:
+                    self.listener.sendto(item[0], self.addr)
+            with self.lock:
+                self.cond.wait(0.2)
+
+    def close(self):
+        with self.lock:
+            if self.closed:
+                return
+            self.closed = True
+            self.cond.notify_all()
+        try:
+            self.send_packet(UTP_FIN)
+        except OSError:
+            pass
+
+
+class UtpListener:
+    """在 BT UDP 端口上接收 μTP 连接。"""
+
+    def __init__(self, port, on_conn, verbose=False):
+        self.on_conn = on_conn
+        self.verbose = verbose
+        self.conns = {}
+        self.closed = False
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            self.sock.bind(('0.0.0.0', port))
+        except OSError:
+            self.sock.bind(('0.0.0.0', 0))
+        self.port = self.sock.getsockname()[1]
+        self.sock.settimeout(0.3)
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def sendto(self, data, addr):
+        try:
+            self.sock.sendto(data, addr)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _decode(data):
+        if len(data) < 20:
+            return None
+        typever, ext, connid, ts, td, wnd, seq, ack = struct.unpack(
+            '>BBHIIIHH', data[:20])
+        ptype = typever >> 4
+        p = 20
+        while ext:
+            if p + 2 > len(data):
+                return None
+            ext, length = struct.unpack('>BB', data[p:p + 2])
+            p += 2 + length
+        return ptype, connid, seq, ack, data[p:]
+
+    def _loop(self):
+        while not self.closed:
+            try:
+                data, addr = self.sock.recvfrom(65536)
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            parsed = self._decode(data)
+            if not parsed:
+                continue
+            ptype, connid, seq, ack, payload = parsed
+            if ptype == UTP_SYN:
+                conn = UtpConnection(self, addr, connid, seq, 'server', self.verbose)
+                self.conns[conn.recv_id] = conn
+                self.send_packet_state(conn)
+                if self.on_conn:
+                    threading.Thread(target=self.on_conn, args=(conn, addr),
+                                     daemon=True).start()
+                continue
+            conn = self.conns.get(connid)
+            if conn is None:
+                continue
+            conn.handle_packet(ptype, seq, ack, payload)
+
+    def send_packet_state(self, conn):
+        conn.send_packet(UTP_STATE, ack=conn.ack, seq=conn.seq)
+
+    def close(self):
+        self.closed = True
+        for conn in list(self.conns.values()):
+            try:
+                conn.close()
+            except Exception:
+                pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
 # ------------------------------------------------------------
 # DHT（BEP 5）：纯标准库实现的精简 Kademlia
 # -----------------------------------------------------------
@@ -1961,7 +2202,7 @@ class BTClient(object):
     def __init__(self, source, out_dir='.', threads=6, timeout=30,
                  limit_pieces=None, insecure=False, verbose=True, port=None,
                  peers_extra=None, resume=True, use_dht=True, seed_secs=0,
-                 iface=None, stun_server=None, punch=True):
+                 iface=None, stun_server=None, punch=True, use_utp=True):
         self.out_dir = out_dir
         self.threads = max(1, int(threads))
         self.timeout = timeout
@@ -1992,8 +2233,10 @@ class BTClient(object):
         self.iface = iface
         self.stun_server = stun_server
         self.punch_enabled = punch
+        self.use_utp = use_utp
         self.udp4 = None
         self.udp6 = None
+        self.utp = None
         self.dht = []
         data = source
         if isinstance(source, str) and os.path.exists(source):
@@ -2314,6 +2557,14 @@ class BTClient(object):
         t = threading.Thread(target=self._accept_loop)
         t.daemon = True
         t.start()
+        if self.use_utp:
+            try:
+                self.utp = UtpListener(self.port, self._serve_conn, self.verbose)
+                if self.verbose:
+                    print('  μTP/UDP 监听 %d 端口' % self.utp.port)
+            except Exception as e:
+                if self.verbose:
+                    print('  μTP 监听启动失败: %s' % e)
         if self.verbose:
             print('  监听 %d 端口，可被其它客户端连入' % self.port)
         return True
@@ -3077,6 +3328,8 @@ class BTClient(object):
             self.udp4.close()
         if self.udp6:
             self.udp6.close()
+        if self.utp:
+            self.utp.close()
         return self.out_dir
 
 # =========================================================
@@ -3198,10 +3451,11 @@ class BTSeeder:
 
     def __init__(self, torrent_path, share_dir, port=6881, use_dht=True,
                  verbose=True, iface=None, stun_server=None, punch=True,
-                 announce=None):
+                 announce=None, use_utp=True):
         self.client = BTClient(torrent_path, out_dir=share_dir, port=port,
                                use_dht=use_dht, verbose=verbose,
-                               iface=iface, stun_server=stun_server, punch=punch)
+                               iface=iface, stun_server=stun_server, punch=punch,
+                               use_utp=use_utp)
         if announce:
             urls = [u.strip() for u in announce.split(',') if u.strip()]
             if urls:
@@ -3281,6 +3535,8 @@ class BTSeeder:
             self.client.udp4.close()
         if self.client.udp6:
             self.client.udp6.close()
+        if self.client.utp:
+            self.client.utp.close()
         if self.client._serve_sock:
             try:
                 self.client._serve_sock.close()
@@ -3295,7 +3551,7 @@ class ShareServer:
                  ed2k_port=4662, kad_port=4672, use_dht=True, use_kad=True,
                  announce=None, iface=None, stun_server=None, punch=True,
                  verbose=True, rescan_interval=300, reannounce_interval=1800,
-                 max_file_size=256 * 1024 * 1024 * 1024):
+                 max_file_size=256 * 1024 * 1024 * 1024, use_utp=True):
         self.share_dir = share_dir
         self.bt_port = bt_port
         self.ed2k_port = ed2k_port
@@ -3306,6 +3562,7 @@ class ShareServer:
         self.iface = iface
         self.stun_server = stun_server
         self.punch = punch
+        self.use_utp = use_utp
         self.verbose = verbose
         self.rescan_interval = max(30, int(rescan_interval))
         self.reannounce_interval = max(60, int(reannounce_interval))
@@ -3356,7 +3613,8 @@ class ShareServer:
                     seeder = BTSeeder(p, self.share_dir, port=self.bt_port,
                                       use_dht=self.use_dht, verbose=self.verbose,
                                       iface=self.iface, stun_server=self.stun_server,
-                                      punch=self.punch, announce=self.announce)
+                                      punch=self.punch, announce=self.announce,
+                                      use_utp=self.use_utp)
                     if seeder.start():
                         with self._lock:
                             self.seeders.append(seeder)
@@ -3605,7 +3863,8 @@ def cmd_serve(args):
                          stun_server=args.stun_server, punch=not args.no_punch,
                          verbose=args.verbose,
                          rescan_interval=args.rescan_interval,
-                         reannounce_interval=args.reannounce_interval)
+                         reannounce_interval=args.reannounce_interval,
+                         use_utp=not args.no_utp)
     server.serve()
     return 0
 
@@ -3644,6 +3903,9 @@ def main():
     p.add_argument('--no-punch', action='store_true',
                    default=os.environ.get('NO_PUNCH', '') in ('1', 'yes', 'true'),
                    help='禁用 UDP 打洞探针')
+    p.add_argument('--no-utp', action='store_true',
+                   default=os.environ.get('NO_UTP', '') in ('1', 'yes', 'true'),
+                   help='禁用 μTP/UDP 对等连接')
     p.add_argument('--rescan-interval', type=int,
                    default=_env_int('RESCAN_INTERVAL', 300),
                    help='运行中重新扫描共享目录的间隔秒数，默认 300')
