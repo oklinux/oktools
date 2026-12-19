@@ -1,6 +1,6 @@
 # rpmbuild -ba packaging/okwsh.spec
 Name:           okwsh
-Version:        0.5.6
+Version:        0.5.7
 Release:        1%{?dist}
 Summary:        Browser-based local WebShell (terminal, file manager, virtual display)
 License:        MIT

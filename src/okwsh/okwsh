@@ -50,7 +50,7 @@ except ImportError:  # Python 3.6 没有 ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-VERSION = "0.5.6"
+VERSION = "0.5.7"
 BASE = Path(__file__).resolve().parent
 STATIC = BASE / "static"
 DEFAULT_CONFIG = os.environ.get("OKWSH_CONFIG") or os.path.expanduser("~/.config/okwsh/config.json")
@@ -340,6 +340,43 @@ def _free_display():
     return None
 
 
+def _free_local_port():
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+    finally:
+        s.close()
+
+
+def _xvnc_unix_supported():
+    xvnc = shutil.which("Xvnc")
+    if not xvnc:
+        return False
+    try:
+        p = subprocess.run([xvnc, "-help"], stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=3)
+        out = p.stdout.decode(errors="ignore")
+        return "rfbunixpath" in out
+    except Exception:
+        return False
+
+
+XVNC_UNIX_SUPPORTED = _xvnc_unix_supported()
+
+
+def _vnc_endpoint(endpoint):
+    """把 vnc_sock 解析成 (kind, addr)，兼容旧版普通路径和 tcp:127.0.0.1:port。"""
+    if not endpoint:
+        return None, None
+    if endpoint.startswith("tcp:"):
+        host, port = endpoint[4:].rsplit(":", 1)
+        return "tcp", (host, int(port))
+    if endpoint.startswith("unix:"):
+        return "unix", endpoint[5:]
+    return "unix", endpoint
+
+
 SESSION_HISTORY_MAX = 512 * 1024  # 每个会话在服务端保留的终端回放缓冲上限
 
 
@@ -370,8 +407,9 @@ class LocalSession:
         self.vnc_dir = None
 
     def _start_display(self, width=1280, height=800):
-        """为会话启动独立的虚拟 X11 显示器（Xvnc，仅 unix socket、无 VNC 密码，由 okwsh 鉴权代理）。
-        分辨率由浏览器侧传入的 width x height 决定。成功返回 DISPLAY 值（如 ':20'），失败返回 None。"""
+        """为会话启动独立的虚拟 X11 显示器（Xvnc，无 VNC 密码，由 okwsh 鉴权代理）。
+        新版 Xvnc 使用本地 Unix socket；老版本不支持该参数时回退到 127.0.0.1 随机端口。
+        成功返回 DISPLAY 值（如 ':20'），失败返回 None。"""
         xvnc = shutil.which("Xvnc")
         if not xvnc:
             return None
@@ -382,41 +420,101 @@ class LocalSession:
         os.chmod(tmp, 0o700)
         sock = os.path.join(tmp, "rfb.sock")
         disp = f":{n}"
-        cmd = [
-            xvnc, disp, "-geometry", f"{width}x{height}", "-depth", "24",
-            "-rfbunixpath", sock, "-rfbport", "-1",
-            "-SecurityTypes", "None", "-localhost", "-AlwaysShared",
-            "-ac", "-nolisten", "tcp", "-dpi", "96",
-        ]
-        try:
-            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                    start_new_session=True)
-        except OSError:
-            shutil.rmtree(tmp, ignore_errors=True)
-            return None
-        deadline = time.time() + 4.0
-        ready = False
-        while time.time() < deadline:
-            if proc.poll() is not None:
-                break
-            if os.path.exists(sock):
-                ready = True
-                break
-            time.sleep(0.05)
-        if not ready:
+        proc = None
+        endpoint = None
+
+        def kill_proc(p):
+            if p is None:
+                return
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
+                os.killpg(p.pid, signal.SIGTERM)
             except OSError:
                 pass
             try:
-                proc.wait(timeout=1)
+                p.wait(timeout=0.5)
             except Exception:
-                pass
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    p.wait(timeout=0.2)
+                except Exception:
+                    pass
+
+        try:
+            if XVNC_UNIX_SUPPORTED:
+                cmd = [
+                    xvnc, disp, "-geometry", f"{width}x{height}", "-depth", "24",
+                    "-rfbunixpath", sock, "-rfbport", "-1",
+                    "-SecurityTypes", "None", "-localhost", "-AlwaysShared",
+                    "-ac", "-nolisten", "tcp", "-dpi", "96",
+                ]
+                try:
+                    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                                            stdout=subprocess.DEVNULL,
+                                            stderr=subprocess.DEVNULL,
+                                            start_new_session=True)
+                except OSError:
+                    proc = None
+                if proc is not None:
+                    deadline = time.time() + 2.0
+                    while time.time() < deadline:
+                        if proc.poll() is not None:
+                            break
+                        if os.path.exists(sock):
+                            endpoint = "unix:" + sock
+                            break
+                        time.sleep(0.05)
+                    if endpoint is None:
+                        kill_proc(proc)
+                        proc = None
+
+            if endpoint is None:
+                rfbport = _free_local_port()
+                cmd = [
+                    xvnc, disp, "-geometry", f"{width}x{height}", "-depth", "24",
+                    "-rfbport", str(rfbport), "-localhost",
+                    "-SecurityTypes", "None", "-AlwaysShared",
+                    "-ac", "-nolisten", "tcp", "-dpi", "96",
+                ]
+                try:
+                    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                                            stdout=subprocess.DEVNULL,
+                                            stderr=subprocess.DEVNULL,
+                                            start_new_session=True)
+                except OSError:
+                    proc = None
+                if proc is not None:
+                    deadline = time.time() + 4.0
+                    while time.time() < deadline:
+                        if proc.poll() is not None:
+                            break
+                        c = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                        try:
+                            c.settimeout(0.1)
+                            c.connect(("127.0.0.1", rfbport))
+                            endpoint = f"tcp:127.0.0.1:{rfbport}"
+                            break
+                        except OSError:
+                            pass
+                        finally:
+                            c.close()
+                        time.sleep(0.05)
+                    if endpoint is None:
+                        kill_proc(proc)
+                        proc = None
+        finally:
+            if endpoint is None:
+                kill_proc(proc)
+                shutil.rmtree(tmp, ignore_errors=True)
+                return None
+
+        if endpoint.startswith("tcp:"):
             shutil.rmtree(tmp, ignore_errors=True)
-            return None
+            tmp = None
         self.display = disp
-        self.vnc_sock = sock
+        self.vnc_sock = endpoint
         self.vnc_proc = proc
         self.vnc_dir = tmp
         return disp
@@ -1120,17 +1218,26 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         sid = self.q1(q, "sid")
         sess = APP["sessions"].get(sid)
-        if (not sess or sess.closed or sess.username != self.user
-                or not sess.vnc_sock or not os.path.exists(sess.vnc_sock)):
+        kind, addr = _vnc_endpoint(sess.vnc_sock if sess else None)
+        if not sess or sess.closed or sess.username != self.user or not kind:
+            try:
+                ws.close()
+            except Exception:
+                pass
+            return
+        if kind == "unix" and not os.path.exists(addr):
             try:
                 ws.close()
             except Exception:
                 pass
             return
         try:
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            if kind == "tcp":
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            else:
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             sock.settimeout(5)
-            sock.connect(sess.vnc_sock)
+            sock.connect(addr)
             sock.settimeout(None)
         except OSError:
             try:

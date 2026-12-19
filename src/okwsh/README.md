@@ -9,7 +9,8 @@
 - Web / WebSocket：标准库 `http.server`（多线程）
 - 终端：pty 直接运行登录用户的 shell（需要以该用户或 root 运行 okwsh；root 运行时可切换到登录用户）
 - 系统账号校验：ctypes 直调 `libpam.so.0`
-- 图形视图：每会话一个 `Xvnc` 虚拟显示器（仅 unix socket），分辨率由浏览器决定，
+- 图形视图：每会话一个 `Xvnc` 虚拟显示器，优先使用本地 Unix socket；
+  老版本 Xvnc 不支持该参数时自动回退到 127.0.0.1 随机端口，分辨率由浏览器决定，
   画面经 noVNC（WebSocket 透传）推送，鼠标/触摸/键盘输入回传
 
 ## 用法

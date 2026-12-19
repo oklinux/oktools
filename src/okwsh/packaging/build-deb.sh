@@ -36,7 +36,7 @@ Description: browser-based local WebShell (terminal, file manager, virtual displ
  okwsh 是单文件本机 WebShell（界面对标 Xshell），不是远程 SSH 客户端：
  用本机系统账号密码（PAM）登录，直接进入本机 shell 和本机文件面板，权限按登录用户。
  前端资源（xterm.js、noVNC）内嵌在单文件里，零第三方 Python 依赖（仅标准库）。
- 每个终端会话附带独立虚拟 X11 显示器（Xvnc，仅 unix socket），分辨率由浏览器决定，
+ 每个终端会话附带独立虚拟 X11 显示器（Xvnc，优先本地 Unix socket，老版本回退 localhost TCP），分辨率由浏览器决定，
  画面经 noVNC 推送，鼠标/触摸/键盘输入回传；没有 Xvnc 时自动降级为纯终端。
  支持 systemd 与 SysV（/etc/init.d/okwsh）两种启动方式。
 CONTROL
