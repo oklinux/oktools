@@ -4,7 +4,7 @@
 set -e
 REPO=$(cd "$(dirname "$0")/../../.." && pwd)
 cd "$REPO"
-VER=${1:-0.3.0}
+VER=${1:-0.4.0}
 ARCH=${ARCH:-all}
 command -v dpkg-deb >/dev/null || { echo "缺少 dpkg-deb" >&2; exit 1; }
 

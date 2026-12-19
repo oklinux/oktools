@@ -401,16 +401,17 @@ SSH 下使用的轻量网页工具，按场景自动选择渲染后端。四个�
 ./okwebview -d "magnet:?xt=urn:btih:..." -o .          # 磁力链接（DHT 取元数据）
 ./okwebview -d ./xxx.torrent --bt-seed 300             # 下完后继续做种 300 秒
 ./okwebview -d ./xxx.torrent --no-dht                  # 只用 tracker/手动 peer
+./okwebview -d ./xxx.torrent --no-utp                  # 只用 TCP 对等连接
 ./okwebview -d ./xxx.torrent --bind-iface eth0         # 绑定指定出口网卡
 ./okwebview -d ./xxx.torrent --stun-server stun.l.google.com:19302
 ./okwebview -d ./xxx.torrent --no-punch                 # 关闭 UDP 打洞探针
 ```
 
-支持：BEP 3 种子解析、HTTP/HTTPS 与 UDP(BEP 15) tracker、WebSocket(`ws/wss`) tracker、TCP 直连对等、BEP 19 webseed、逐分片 SHA1 校验、多文件按目录落盘、已下载分片自动跳过续传；BEP 5 DHT（节点引导、get_peers 迭代查找、announce_peer、被动应答）；BEP 9/10 扩展协议与磁力链接取元数据；BEP 11 PEX（接收并在做种连接里下发）；BEP 14 LSD 组播发现；被动监听端口做种上传（含 bitfield、request 应答、ut_metadata 下发）。UDP 穿透层参考 okrp 的模式：DHT 与 UDP tracker 复用同一 UDP 端点，通过 STUN 探测外网映射，可选绑定出口网卡，连接 TCP peer 前发送 UDP 探针，失败后仍回退 TCP 连接。
+支持：BEP 3 种子解析、HTTP/HTTPS 与 UDP(BEP 15) tracker、WebSocket(`ws/wss`) tracker、TCP 与最小 μTP/UDP（BEP 29）对等连接（出站优先 μTP、失败回退 TCP，按 BEP 29 的 connection_id 方向收发，可被动接收 μTP；`--no-utp` 可关闭）、BEP 19 webseed、逐分片 SHA1 校验、多文件按目录落盘、已下载分片自动跳过续传；BEP 5 DHT（节点引导、get_peers 迭代查找、announce_peer、被动应答）；BEP 9/10 扩展协议与磁力链接取元数据；BEP 11 PEX（接收并在做种连接里下发）；BEP 14 LSD 组播发现；被动监听端口做种上传（含 bitfield、request 应答、ut_metadata 下发）。UDP 穿透层参考 okrp 的模式：DHT 与 UDP tracker 复用同一 UDP 端点，通过 STUN 探测外网映射，可选绑定出口网卡，连接 TCP peer 前发送 UDP 探针，失败后仍回退 TCP 连接。
 
 IPv6：DHT 双栈（IPv4 `nodes` + IPv6 `nodes6`，`values` 按连接族解析，v6 引导走域名 AAAA，并会用 v4 节点返回的 `nodes6` 当种子节点）；对等连接、监听端口（双栈 `::` 监听，IPv4 映射可连）、HTTP tracker 的 `peers6`、UDP tracker 按域名解析结果选 IPv4/IPv6 均支持；手动 peer 写 `[2001:db8::1]:6881` 即可。
 
-已知限制：LSD 只有 IPv4 组播 239.192.152.143:6771（BEP 14 本身只有 IPv4 定义）；不做全量 DHT 爬虫；不做上传限速、不做选择性下载全部文件；WebSocket tracker 走纯文本 announce，未在真实服务上验证过；μTP 为最小服务端实现，不含 SACK、LEDBAT、出站 μTP 和报文大小自适应。
+已知限制：LSD 只有 IPv4 组播 239.192.152.143:6771（BEP 14 本身只有 IPv4 定义）；不做全量 DHT 爬虫；不做上传限速、不做选择性下载全部文件；WebSocket tracker 走纯文本 announce，未在真实服务上验证过；μTP 为最小实现，不含 SACK、LEDBAT 延迟拥塞控制和报文大小自适应。
 
 #### eD2K / 电驴（纯标准库，不依赖 aMule/eMule）
 
