@@ -4,7 +4,7 @@
 set -e
 REPO=$(cd "$(dirname "$0")/../../.." && pwd)
 cd "$REPO"
-VER=${1:-0.1.0}
+VER=${1:-0.2.0}
 ARCH=${ARCH:-all}
 command -v dpkg-deb >/dev/null || { echo "缺少 dpkg-deb" >&2; exit 1; }
 
@@ -32,7 +32,7 @@ Depends: python3
 Recommends: python3-pyqt5, python3-pyqt5.qtwebkit, python3-gi, gir1.2-webkit2-4.0, qtbase5-dev, libqt5webkit5-dev, build-essential
 Homepage: https://github.com/oklinux/oktools
 Description: SSH 下使用的轻量交互式网页/下载工具
- 轻量交互式网页工具，qt / pyqt / gtk / http 四后端自动选择；另支持 HTTP/FTP/file/BitTorrent/eD2K 下载与截图。
+ 轻量交互式网页工具，qt / pyqt / gtk / http 四后端自动选择；另支持 HTTP/FTP/file/BitTorrent/eD2K/KAD 下载、源发布与截图。
 CONTROL
 
 cat > "$ROOT/DEBIAN/postinst" <<'POSTINST'

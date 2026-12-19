@@ -25,6 +25,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from html.parser import HTMLParser
 
 BACKEND_ORDER = ('qt', 'pyqt', 'gtk', 'http')
@@ -1255,6 +1256,11 @@ def repl(backend, cookie_file=None, insecure=False):
                 print(backend.shot(args[0] if args else 'okwebview.png'))
             elif cmd == 'post':
                 backend.post(args)
+            elif cmd == 'share':
+                if not args:
+                    print('用法: share 目录')
+                else:
+                    run_ed2k_share(args[0], verbose=False)
             elif cmd in ('download', 'd'):
                 if not args:
                     print('用法: d URL [文件名]')
@@ -1908,6 +1914,356 @@ def ed2k_find_sources(servers, fhash, fsize, want=40, timeout=8, verbose=False):
     return out
 
 
+# ---------------- eMule KAD / Kademlia over UDP ----------------
+KAD_PROTO = 0xE4
+KAD_BOOTSTRAP_REQ = 0x01
+KAD_BOOTSTRAP_RES = 0x09
+KAD_HELLO_REQ = 0x11
+KAD_HELLO_RES = 0x19
+KAD_REQ = 0x21
+KAD_RES = 0x29
+KAD_SEARCH_SOURCE_REQ = 0x34
+KAD_SEARCH_RES = 0x3B
+KAD_PUBLISH_SOURCE_REQ = 0x44
+KAD_PUBLISH_RES = 0x4B
+KAD_PING = 0x60
+KAD_PONG = 0x61
+ED2K_NODES_URL = 'https://upd.emule-security.org/nodes.dat'
+
+KAD_TAG_FILENAME = 0x01
+KAD_TAG_FILESIZE = 0x02
+KAD_TAG_SOURCETYPE = 0xFF
+KAD_TAG_SOURCEPORT = 0xFD
+KAD_TAG_SOURCEUPORT = 0xFC
+KAD_TAG_SOURCEIP = 0xFE
+
+
+def _kad_pkt(op, pl):
+    return bytes([KAD_PROTO, op]) + pl
+
+
+def _kad_tag_int8(tid, val):
+    return b'\x09' + struct.pack('<H', 1) + bytes([tid]) + bytes([val & 0xff])
+
+
+def _kad_tag_int16(tid, val):
+    return b'\x08' + struct.pack('<H', 1) + bytes([tid]) + struct.pack('<H', val & 0xffff)
+
+
+def _kad_tag_int32(tid, val):
+    return b'\x03' + struct.pack('<H', 1) + bytes([tid]) + struct.pack('<I', val & 0xffffffff)
+
+
+def _kad_tag_str(tid, val):
+    if isinstance(val, str):
+        val = val.encode('utf-8', 'replace')
+    return b'\x02' + struct.pack('<H', 1) + bytes([tid]) + struct.pack('<H', len(val)) + val
+
+
+def _kad_read_tags(pl, p):
+    tags = []
+    while p < len(pl):
+        if p + 4 > len(pl):
+            break
+        typ = pl[p]
+        p += 1
+        nl = struct.unpack('<H', pl[p:p + 2])[0]
+        p += 2
+        if nl != 1 or p >= len(pl):
+            break
+        tid = pl[p]
+        p += 1
+        if typ == 0x02:
+            if p + 2 > len(pl):
+                break
+            vl = struct.unpack('<H', pl[p:p + 2])[0]
+            p += 2
+            val = pl[p:p + vl]
+            p += vl
+        elif typ == 0x03:
+            if p + 4 > len(pl):
+                break
+            val = struct.unpack('<I', pl[p:p + 4])[0]
+            p += 4
+        elif typ == 0x08:
+            if p + 2 > len(pl):
+                break
+            val = struct.unpack('<H', pl[p:p + 2])[0]
+            p += 2
+        elif typ == 0x09:
+            val = pl[p]
+            p += 1
+        elif typ == 0x07:
+            if p + 2 > len(pl):
+                break
+            vl = struct.unpack('<H', pl[p:p + 2])[0]
+            p += 2
+            val = pl[p:p + vl]
+            p += vl
+        else:
+            break
+        tags.append((tid, val))
+    return tags, p
+
+
+def ed2k_load_kad_nodes(data=None, url=None, timeout=10):
+    """解析 nodes.dat v0/v1/v2/v3，返回 (nid, ip, udp, tcp, version)。"""
+    if data is None:
+        try:
+            req = urllib.request.Request(url or ED2K_NODES_URL,
+                                        headers={'User-Agent': 'okwebview'})
+            data = urllib.request.urlopen(req, timeout=timeout).read()
+        except Exception:
+            return []
+    out = []
+    if len(data) < 4:
+        return out
+    p = 0
+    version = 0
+    if data[:4] == b'\x00\x00\x00\x00':
+        version = struct.unpack('<I', data[4:8])[0]
+        p = 8
+        if version == 3:
+            p = 12
+        if p + 4 > len(data):
+            return out
+        count = struct.unpack('<I', data[p:p + 4])[0]
+        p += 4
+    else:
+        count = struct.unpack('<I', data[0:4])[0]
+        p = 4
+    wide = version == 2
+    for _ in range(min(count, 1000)):
+        if p + 25 > len(data):
+            break
+        nid = data[p:p + 16]
+        ipraw = data[p + 16:p + 20]
+        udp, tcp, ver = struct.unpack('<HHB', data[p + 20:p + 25])
+        p += 25
+        if wide:
+            p += 9
+        try:
+            ip = socket.inet_ntoa(ipraw[::-1])
+        except OSError:
+            continue
+        if udp and ip not in ('0.0.0.0', '255.255.255.255'):
+            out.append((nid, ip, udp, tcp, ver))
+    return out
+
+
+class EdKadNode:
+    """最小 eMule Kad2 UDP 节点：bootstrap、源查找、源发布。"""
+
+    def __init__(self, tcp_port=4662, udp_port=0, verbose=False, nodes_data=None,
+                 nodes_url=None):
+        self.node_id = os.urandom(16)
+        self.tcp_port = tcp_port
+        self.verbose = verbose
+        self.contacts = {}
+        self.lock = threading.Lock()
+        self.pending = {}
+        self.closed = False
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            self.sock.bind(('0.0.0.0', udp_port or 0))
+        except OSError:
+            self.sock.bind(('0.0.0.0', 0))
+        self.udp_port = self.sock.getsockname()[1]
+        self.sock.settimeout(0.3)
+        for nid, ip, udp, tcp, ver in ed2k_load_kad_nodes(nodes_data, nodes_url):
+            self.add_contact((ip, udp), nid, tcp, ver)
+        self._thread = threading.Thread(target=self._loop)
+        self._thread.daemon = True
+        self._thread.start()
+
+    def add_contact(self, addr, nid, tcp_port=0, version=8):
+        if not nid or len(nid) != 16:
+            return
+        ip, udp = addr
+        if ip in ('0.0.0.0', '255.255.255.255') or not udp:
+            return
+        with self.lock:
+            self.contacts[nid] = [ip, udp, tcp_port or 0, version, time.time()]
+
+    def _send(self, op, pl, addr):
+        try:
+            self.sock.sendto(_kad_pkt(op, pl), addr)
+        except OSError:
+            pass
+
+    def _request(self, req_op, res_op, pl, addr, timeout=4):
+        key = (addr, res_op)
+        ev = threading.Event()
+        with self.lock:
+            self.pending[key] = [ev, None]
+        self._send(req_op, pl, addr)
+        ev.wait(timeout)
+        with self.lock:
+            item = self.pending.pop(key, None)
+        return item[1] if item else None
+
+    def _loop(self):
+        while not self.closed:
+            try:
+                data, addr = self.sock.recvfrom(65536)
+            except socket.timeout:
+                continue
+            except OSError:
+                if self.closed:
+                    return
+                continue
+            if len(data) < 2:
+                continue
+            proto, op = data[0], data[1]
+            if proto == 0xE5:
+                try:
+                    data = zlib.decompress(data[2:])
+                except Exception:
+                    continue
+                if len(data) < 2:
+                    continue
+                proto, op = data[0], data[1]
+            if proto != KAD_PROTO:
+                continue
+            pl = data[2:]
+            with self.lock:
+                item = self.pending.pop((addr, op), None)
+            if item:
+                item[1] = pl
+                item[0].set()
+                continue
+            self._handle_inbound(op, pl, addr)
+
+    def _handle_inbound(self, op, pl, addr):
+        if op == KAD_BOOTSTRAP_RES:
+            self._parse_bootstrap_res(pl, addr)
+        elif op in (KAD_BOOTSTRAP_REQ, KAD_HELLO_REQ):
+            self._send(KAD_BOOTSTRAP_RES if op == KAD_BOOTSTRAP_REQ
+                       else KAD_HELLO_RES,
+                       self.node_id + struct.pack('<H', self.tcp_port) +
+                       b'\x08' + struct.pack('<B', 0), addr)
+        elif op == KAD_PING:
+            self._send(KAD_PONG, b'', addr)
+
+    def _parse_bootstrap_res(self, pl, addr):
+        if len(pl) < 21:
+            return
+        nid = pl[:16]
+        tcp = struct.unpack('<H', pl[16:18])[0]
+        ver = pl[18]
+        self.add_contact(addr, nid, tcp, ver)
+        p = 19
+        count = struct.unpack('<H', pl[p:p + 2])[0]
+        p += 2
+        for _ in range(count):
+            if p + 25 > len(pl):
+                break
+            cnid = pl[p:p + 16]
+            ip = socket.inet_ntoa(pl[p + 16:p + 20])
+            udp, ctcp, cver = struct.unpack('<HHB', pl[p + 20:p + 25])
+            p += 25
+            self.add_contact((ip, udp), cnid, ctcp, cver)
+
+    def closest(self, target, limit=8):
+        with self.lock:
+            items = list(self.contacts.items())
+        items.sort(key=lambda kv: int.from_bytes(
+            bytes(x ^ y for x, y in zip(kv[0], target)), 'big'))
+        return [(nid, v) for nid, v in items[:limit]]
+
+    def bootstrap(self, timeout=8):
+        contacts = self.closest(self.node_id, 20)
+        for _, v in contacts:
+            self._request(KAD_BOOTSTRAP_REQ, KAD_BOOTSTRAP_RES, b'',
+                          (v[0], v[1]), min(2, timeout))
+        if self.verbose:
+            print('  KAD 引导完成，节点 %d 个' % len(self.contacts))
+        return len(self.contacts)
+
+    @staticmethod
+    def _parse_sources(pl, from_addr):
+        out = []
+        if len(pl) < 18:
+            return out
+        count = struct.unpack('<H', pl[16:18])[0]
+        p = 18
+        for _ in range(count):
+            if p + 16 > len(pl):
+                break
+            sid = pl[p:p + 16]
+            p += 16
+            tags, p = _kad_read_tags(pl, p)
+            ip = from_addr[0]
+            tcp = 0
+            for tid, val in tags:
+                if tid == KAD_TAG_SOURCEIP and isinstance(val, bytes) and len(val) >= 4:
+                    try:
+                        ip = socket.inet_ntoa(val[:4])
+                    except OSError:
+                        pass
+                elif tid == KAD_TAG_SOURCEPORT:
+                    tcp = int(val)
+                elif tid == KAD_TAG_SOURCEUPORT and not tcp:
+                    tcp = int(val)
+            if tcp and ip not in ('0.0.0.0', '255.255.255.255'):
+                out.append((ip, tcp))
+        return out
+
+    def search_sources(self, fhash, fsize, timeout=15):
+        target = bytes.fromhex(fhash)
+        found = set()
+        deadline = time.time() + timeout
+        visited = set()
+        for _ in range(3):
+            batch = [(nid, v) for nid, v in self.closest(target, 8)
+                     if (v[0], v[1]) not in visited][:6]
+            if not batch:
+                break
+            for nid, v in batch:
+                visited.add((v[0], v[1]))
+                if time.time() > deadline:
+                    break
+                pl = target + struct.pack('<H', 0) + struct.pack('<Q', fsize)
+                res = self._request(KAD_SEARCH_SOURCE_REQ, KAD_SEARCH_RES, pl,
+                                    (v[0], v[1]),
+                                    min(4, max(1, deadline - time.time())))
+                if res:
+                    for src in self._parse_sources(res, (v[0], v[1])):
+                        found.add(src)
+            if self.verbose and found:
+                print('  KAD 已找到源 %d 个' % len(found))
+        return sorted(found)
+
+    def publish_source(self, fhash, name, size, source_id=None, limit=10):
+        target = bytes.fromhex(fhash)
+        source_id = source_id or self.node_id
+        tags = b''.join((
+            _kad_tag_int8(KAD_TAG_SOURCETYPE, 1),
+            _kad_tag_int16(KAD_TAG_SOURCEPORT, self.tcp_port),
+            _kad_tag_int16(KAD_TAG_SOURCEUPORT, self.udp_port),
+            _kad_tag_int32(KAD_TAG_FILESIZE, size),
+            _kad_tag_str(KAD_TAG_FILENAME, name),
+        ))
+        payload = target + source_id + tags
+        ok = 0
+        for _, v in self.closest(target, limit):
+            res = self._request(KAD_PUBLISH_SOURCE_REQ, KAD_PUBLISH_RES,
+                                payload, (v[0], v[1]), 2)
+            if res is not None:
+                ok += 1
+        if self.verbose:
+            print('  KAD 发布源成功 %d/%d' % (ok, limit))
+        return ok
+
+    def close(self):
+        self.closed = True
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
 class _EdPeer:
     def __init__(self, ip, port, fhash, fsize, out, lock, verbose=False):
         self.ip, self.port = ip, port
@@ -2077,8 +2433,9 @@ class _EdPeer:
 
 
 def run_ed2k(link, out=None, threads=4, timeout=10, verbose=False,
-             server_list=None, peers_extra=None):
-    """ed2k:// 下载：服务器找源、并发握手筛选可用 peer，再按块多线程拉取。"""
+             server_list=None, peers_extra=None, use_kad=True,
+             share_dir=None, tcp_port=4662, kad_port=4672, seed_secs=0):
+    """ed2k:// 下载：服务器/KAD 找源、并发握手筛选 peer，再按块多线程拉取。"""
     try:
         sys.stdout.reconfigure(line_buffering=True)
     except Exception:
@@ -2099,6 +2456,20 @@ def run_ed2k(link, out=None, threads=4, timeout=10, verbose=False,
     sources = list(peers_extra or []) + ed2k_find_sources(
         servers, fhash, size, want=max(20, threads * 10),
         timeout=timeout, verbose=verbose)
+
+    kad = None
+    if use_kad:
+        try:
+            kad = EdKadNode(tcp_port, kad_port, verbose)
+            kad.bootstrap()
+            kad_sources = kad.search_sources(fhash, size, timeout=max(8, timeout))
+            if kad_sources:
+                print('KAD 找到源 %d 个' % len(kad_sources))
+                sources.extend(kad_sources)
+        except Exception as e:
+            if verbose:
+                print('  KAD 查找失败: %s' % e)
+            kad = None
 
     def _ok_src(x):
         ip, port = x
@@ -2121,6 +2492,8 @@ def run_ed2k(link, out=None, threads=4, timeout=10, verbose=False,
     print('可用源地址 %d 个' % len(sources))
     if not sources:
         print('没找到源（该文件可能没被服务器收录，或所有源都离线）')
+        if kad is not None:
+            kad.close()
         return False
 
     if not os.path.exists(path) or os.path.getsize(path) != size:
@@ -2379,6 +2752,203 @@ def run_ed2k(link, out=None, threads=4, timeout=10, verbose=False,
         return False
     print('完成: %s (%d 字节) 校验通过 %s  %.0f KB/s' % (
         path, size, ok_hash, size / 1024.0 / max(1.0, time.time() - t0)))
+
+    if share_dir:
+        try:
+            os.makedirs(share_dir, exist_ok=True)
+            shared_path = os.path.join(share_dir, name)
+            if os.path.abspath(shared_path) != os.path.abspath(path):
+                shutil.copy2(path, shared_path)
+            server = EdShareServer({}, tcp_port, kad, verbose)
+            info = server.add_file(shared_path, name)
+            if kad is not None and info is not None:
+                kad.publish_source(fhash, name, size)
+            if seed_secs > 0:
+                print('电驴共享中，继续做种 %d 秒（TCP %d / UDP %d）' % (
+                    seed_secs, tcp_port, kad_port))
+                t0s = time.time()
+                while time.time() - t0s < seed_secs:
+                    time.sleep(1)
+            server.close()
+            if kad is not None:
+                kad.close()
+        except Exception as e:
+            if verbose:
+                print('  共享发布失败: %s' % e)
+    elif kad is not None:
+        kad.close()
+    return True
+
+
+def ed2k_scan_share(root, verbose=False):
+    """递归扫描目录，返回可共享的本地文件路径。"""
+    out = []
+    if not root or not os.path.isdir(root):
+        return out
+    max_size = 256 * 1024 * 1024 * 1024
+    for dirpath, _, files in os.walk(root):
+        for fn in files:
+            p = os.path.join(dirpath, fn)
+            try:
+                if not os.path.isfile(p) or os.path.getsize(p) > max_size:
+                    continue
+                out.append(p)
+            except OSError:
+                continue
+    if verbose:
+        print('  共享目录扫描到文件 %d 个' % len(out))
+    return out
+
+
+class EdShareServer:
+    """最小 eD2K TCP 回传服务：应答 hello、文件状态、hashset、块请求。"""
+
+    def __init__(self, catalog, tcp_port=4662, kad=None, verbose=False):
+        self.catalog = catalog
+        self.tcp_port = tcp_port
+        self.kad = kad
+        self.verbose = verbose
+        self.closed = False
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            self.sock.bind(('0.0.0.0', tcp_port))
+        except OSError:
+            self.sock.bind(('0.0.0.0', 0))
+        self.tcp_port = self.sock.getsockname()[1]
+        self.sock.listen(20)
+        self._thread = threading.Thread(target=self._accept)
+        self._thread.daemon = True
+        self._thread.start()
+
+    def add_file(self, path, name=None):
+        try:
+            h_hex, size, parts = ed2k_hash_file(path)
+            h = bytes.fromhex(h_hex)
+            name = name or os.path.basename(path)
+            self.catalog[h] = {
+                'path': path,
+                'name': name,
+                'size': size,
+                'parts': parts,
+            }
+            return self.catalog[h]
+        except Exception as e:
+            if self.verbose:
+                print('  加入共享失败 %s: %s' % (path, e))
+            return None
+
+    def _accept(self):
+        while not self.closed:
+            try:
+                conn, addr = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(conn, addr),
+                             daemon=True).start()
+
+    def _hello_answer(self):
+        tags = (_ed_tag_str(0x01, b'okwebview') +
+                _ed_tag_int(0x11, 0x3c) +
+                _ed_tag_int(0x0f, self.tcp_port))
+        return _ed_pkt(0x4c, os.urandom(16) +
+                       struct.pack('<I', 0x11223344) +
+                       struct.pack('<H', self.tcp_port) +
+                       struct.pack('<I', 1) + tags +
+                       struct.pack('<I', 0) + struct.pack('<H', 0))
+
+    def _serve(self, conn, addr):
+        conn.settimeout(30)
+        ed = _EdSocket(conn)
+        try:
+            while not self.closed:
+                proto, op, pl = ed.recv_pkt(30)
+                if proto == 0xe3:
+                    if op == 0x01:
+                        conn.sendall(self._hello_answer())
+                    elif op in (0x58, 0x4f, 0x51, 0x54) and len(pl) >= 16:
+                        h = pl[:16]
+                        info = self.catalog.get(h)
+                        if info is None:
+                            conn.sendall(_ed_pkt(0x48, h))
+                            continue
+                        if op == 0x58:
+                            nb = info['name'].encode('utf-8', 'replace')
+                            conn.sendall(_ed_pkt(0x59, h +
+                                                 struct.pack('<I', len(nb)) + nb))
+                        elif op == 0x4f:
+                            nparts = len(info['parts'])
+                            bitlen = (nparts + 7) // 8
+                            bits = b'\xff' * bitlen
+                            if nparts % 8:
+                                bits = bits[:-1] + bytes(
+                                    [bits[-1] & ((1 << (nparts % 8)) - 1)])
+                            conn.sendall(_ed_pkt(0x50, h +
+                                                 struct.pack('<H', nparts) + bits))
+                        elif op == 0x51:
+                            conn.sendall(_ed_pkt(0x52,
+                                                 struct.pack('<H', len(info['parts'])) +
+                                                 b''.join(info['parts'])))
+                        elif op == 0x54:
+                            conn.sendall(_ed_pkt(0x55, b''))
+                    elif op == 0x47 and len(pl) >= 40:
+                        h = pl[:16]
+                        info = self.catalog.get(h)
+                        if info is None:
+                            continue
+                        starts = struct.unpack('<III', pl[16:28])
+                        ends = struct.unpack('<III', pl[28:40])
+                        for a, b in zip(starts, ends):
+                            if a >= b or b > info['size']:
+                                continue
+                            with open(info['path'], 'rb') as rf:
+                                rf.seek(a)
+                                data = rf.read(b - a)
+                            if len(data) != b - a:
+                                continue
+                            conn.sendall(_ed_pkt(0x46, h +
+                                                 struct.pack('<I', a) +
+                                                 struct.pack('<I', b) + data))
+                elif proto == 0xc5 and op == 0x01:
+                    conn.sendall(b'\xc5' + struct.pack('<I', 1) + b'\x02')
+        except Exception:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def close(self):
+        self.closed = True
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def run_ed2k_share(root, tcp_port=4662, kad_port=4672, serve_secs=0,
+                   verbose=False):
+    """扫描本地目录，计算电驴哈希并通过 KAD 发布源。"""
+    server = EdShareServer({}, tcp_port, None, verbose)
+    for p in ed2k_scan_share(root, verbose):
+        server.add_file(p)
+    kad = None
+    try:
+        kad = EdKadNode(server.tcp_port, kad_port, verbose)
+        kad.bootstrap()
+        for h, info in server.catalog.items():
+            kad.publish_source(h.hex(), info['name'], info['size'])
+        print('共享 %d 个文件，TCP %d / UDP %d' % (
+            len(server.catalog), server.tcp_port, kad.udp_port))
+        if serve_secs > 0:
+            t0 = time.time()
+            while time.time() - t0 < serve_secs:
+                time.sleep(1)
+    finally:
+        server.close()
+        if kad is not None:
+            kad.close()
     return True
 
 
@@ -4014,9 +4584,19 @@ def main():
                     help='下载完成后继续做种 N 秒')
     ap.add_argument('--ed2k-servers', help='逗号分隔的 ed2k 服务器 ip:port，优先使用')
     ap.add_argument('--ed2k-peer', help='手动指定 ed2k peer，ip:port[,ip:port]')
+    ap.add_argument('--no-kad', action='store_true', help='禁用 eMule KAD UDP 发现')
+    ap.add_argument('--ed2k-share-dir', help='扫描并共享该目录，同时把完成的电驴文件放入该目录')
+    ap.add_argument('--ed2k-port', type=int, default=4662, help='电驴 TCP 回传端口，默认 4662')
+    ap.add_argument('--ed2k-kad-port', type=int, default=4672, help='KAD UDP 端口，默认 4672')
+    ap.add_argument('--ed2k-seed', type=int, default=0, help='电驴共享做种秒数，0 为只发布不驻留')
     ap.add_argument('--list-backends', action='store_true', help='显示各后端可用性')
     ap.add_argument('-v', '--verbose', action='store_true')
     args = ap.parse_args()
+
+    if args.ed2k_share_dir and not args.download:
+        return 0 if run_ed2k_share(args.ed2k_share_dir, args.ed2k_port,
+                                   args.ed2k_kad_port, args.ed2k_seed,
+                                   args.verbose) else 1
 
     if args.download:
         try:
@@ -4028,7 +4608,12 @@ def main():
                 return 0 if run_ed2k(args.download, args.output, args.threads,
                                      verbose=args.verbose,
                                      server_list=srv,
-                                     peers_extra=parse_peers(args.ed2k_peer)) else 1
+                                     peers_extra=parse_peers(args.ed2k_peer),
+                                     use_kad=not args.no_kad,
+                                     share_dir=args.ed2k_share_dir,
+                                     tcp_port=args.ed2k_port,
+                                     kad_port=args.ed2k_kad_port,
+                                     seed_secs=args.ed2k_seed) else 1
             if is_torrent(args.download):
                 return run_bt(args.download, args.output or '.', args.threads,
                               args.insecure, args.bt_pieces,

@@ -413,13 +413,17 @@ IPv6：DHT 双栈（IPv4 `nodes` + IPv6 `nodes6`，`values` 按连接族解析�
 ./okwebview -d "ed2k://|file|xxx.exe|3389035|3D366ED505B977FC61C9A6EE01E96329|/" -o .
 ./okwebview -d "ed2k://..." --ed2k-peer 1.2.3.4:4662      # 手动指定 peer
 ./okwebview -d "ed2k://..." --ed2k-servers 1.2.3.4:4232   # 手动指定服务器
+./okwebview -d "ed2k://..." --ed2k-share-dir /tmp/share --ed2k-seed 300
+./okwebview --ed2k-share-dir /tmp/share --ed2k-seed 3600   # 只扫描共享目录并发布源
 ```
 
-支持：自写 MD4（RFC1320）与 eD2K 哈希（分片 9728000 字节、片哈希串接再 MD4；单分片文件直接用文件 MD4）；server.met 解析（默认 upd.emule-security.org）；服务器 LOGIN 与 GET_SOURCES（登录需带服务器能力标签，只发名字/版本会被静默丢包）；客户端 HELLO、EMULEINFO、REQUESTFILENAME、SETREQFILEID/FILESTATUS、HASHSETREQUEST、STARTUPLOADREQ、REQUESTPARTS/SENDINGPART；按 FILESTATUS 位图只向该 peer 实际持有的分片要数据；多 peer 并行握手筛选（试拉一个块确认真的有数据），再按分片窗口并发拉取；多分片用 hashset 逐片 MD4 校验；已存在且校验通过的分片直接跳过（续传）。
+支持：自写 MD4（RFC1320）与 eD2K 哈希（分片 9728000 字节、片哈希串接再 MD4；单分片文件直接用文件 MD4）；server.met 解析（默认 upd.emule-security.org）；服务器 LOGIN 与 GET_SOURCES；客户端 HELLO、EMULEINFO、REQUESTFILENAME、SETREQFILEID/FILESTATUS、HASHSETREQUEST、STARTUPLOADREQ、REQUESTPARTS/SENDINGPART；按 FILESTATUS 位图只向该 peer 实际持有的分片要数据；多 peer 并行握手筛选（试拉一个块确认真的有数据），再按分片窗口并发拉取；多分片用 hashset 逐片 MD4 校验；已存在且校验通过的分片直接跳过（续传）。
 
-实测：真实 eMule peer 下 `eMule0.50a-Installer.exe`（3389035 字节），MD4 `3D366ED505B977FC61C9A6EE01E96329` 与链接一致；20MB/3 分片文件 hashset 全片校验通过；在 x86_64 Ubuntu 20.04 与 Loongnix mips64 / Python 3.7 两台机器上各自下完，sha256 完全相同（`28411261cb3f...c832`）。
+KAD/UDP：读取 nodes.dat 引导 Kad2 路由表，发送源查找请求并解析源地址；解析 zlib 压缩的 Kad2 应答；把本地目录文件计算哈希后作为源发布到 KAD。共享侧提供最小 TCP 回传服务：应答 HELLO、文件名、文件位图、hashset、槽位确认和块请求，读取本地文件并回传 SENDINGPART。
 
-已知限制：只做 eD2K（TCP 服务器 + 客户端协议），不做 Kad（UDP Kademlia）；不做上传共享、积分、好友槽；eD2K 协议本身是 IPv4，IPv6 只在 BitTorrent/DHT 那条线支持；冷门文件可能全无源。
+实测：真实 eMule peer 下 `eMule0.50a-Installer.exe`（3389035 字节），MD4 `3D366ED505B977FC61C9A6EE01E96329` 与链接一致；20MB/3 分片文件 hashset 全片校验通过；在 x86_64 Ubuntu 20.04 与 Loongnix mips64 / Python 3.7 两台机器上各自下完，sha256 完全相同（`28411261cb3f...c832`）；本地回传服务已用环回连接验证 HELLO、文件位图和 18432 字节块应答。
+
+已知限制：KAD 未实现混淆/加密握手、UDP key 校验和关键词搜索；共享没有积分、好友槽、排队优先级、上传限速和 AICH；eD2K 协议本身是 IPv4，IPv6 只在 BitTorrent/DHT 那条线支持；冷门文件可能全无源。
 
 
 互通情况：已与 Transmission 2.94 实测互通（5MB/20 分片单文件种子，4 线程下载完成后整文件 SHA1 与源一致）。针对其回包省略 length 字段的情况做了自适应解析，并给每条连接分配独立 peer id 避免被对端按重复 ID 断开。
