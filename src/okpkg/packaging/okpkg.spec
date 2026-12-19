@@ -1,6 +1,6 @@
 # rpmbuild -ba src/okpkg/packaging/okpkg.spec
 Name:           okpkg
-Version:        0.1.0
+Version:        0.1.1
 Release:        1%{?dist}
 Summary:        在 Slackware 上转换安装 deb 包
 License:        MIT

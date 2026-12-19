@@ -312,7 +312,9 @@ def convert(deb, keep=False, force=False, quiet=False):
             "deps": meta.get("Depends", ""),
         }
 
-        # conffiles 改名 .new，升级时不会覆盖用户改过的配置
+        # conffiles 改名 .new，升级时不会覆盖用户改过的配置；
+        # 首次安装时 doinst 再把 .new 恢复成活动配置。
+        conf_news = []
         cf = os.path.join(work, "ctrl", "conffiles")
         if os.path.isfile(cf):
             with open(cf, "r", errors="replace") as f:
@@ -323,6 +325,7 @@ def convert(deb, keep=False, force=False, quiet=False):
                     target = os.path.join(root, rel)
                     if os.path.isfile(target):
                         os.rename(target, target + ".new")
+                        conf_news.append("/" + rel + ".new")
 
         inst = os.path.join(root, "install")
         os.makedirs(inst, exist_ok=True)
@@ -334,9 +337,26 @@ def convert(deb, keep=False, force=False, quiet=False):
                 lines = f.read().splitlines()
             while lines and lines[0].startswith("#!"):
                 lines.pop(0)
-            return lines
+            out = []
+            for line in lines:
+                # installpkg 调 doinst 时不带 dpkg 阶段参数，按 configure 执行。
+                line = re.sub(r'if\s+\[\s+"\$1"\s+=\s+"configure"\s+\]',
+                              'if [ "${1:-configure}" = "configure" ]', line)
+                # 嵌入 doinst 后不能让 postinst 的结尾 exit 0 截断后续动作。
+                if re.match(r'^\s*exit\s+0\s*$', line):
+                    continue
+                out.append(line)
+            return out
 
         doinst = ["#!/bin/sh"]
+        if conf_news:
+            doinst.append("# 首次安装：从 .new 恢复默认配置，已有配置不覆盖")
+            for news in conf_news:
+                target = news[:-4]
+                doinst.append('if [ ! -f "%s" ] && [ -f "%s" ]; then' % (target, news))
+                doinst.append('  cp -a "%s" "%s"' % (news, target))
+                doinst.append("fi")
+
         pre = os.path.join(work, "ctrl", "preinst")
         if os.path.isfile(pre):
             doinst.append("# 以下为 deb preinst，Slackware 无对应阶段，仅在 doinst 里尽力执行")
@@ -344,6 +364,27 @@ def convert(deb, keep=False, force=False, quiet=False):
         post = os.path.join(work, "ctrl", "postinst")
         if os.path.isfile(post):
             doinst.extend(script_lines(post))
+
+        init_rel = None
+        for cand in (os.path.join("etc", "init.d", pkg["name"]),
+                     os.path.join("etc", "rc.d", "init.d", pkg["name"])):
+            if os.path.isfile(os.path.join(root, cand)):
+                init_rel = cand
+                break
+        if init_rel:
+            wrapper_rel = os.path.join("etc", "rc.d", "rc." + pkg["name"])
+            os.makedirs(os.path.join(root, os.path.dirname(wrapper_rel)), exist_ok=True)
+            with open(os.path.join(root, wrapper_rel), "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\nexec /%s \"$1\"\n" % init_rel)
+            os.chmod(os.path.join(root, wrapper_rel), 0o755)
+            doinst.append('chmod 755 /%s' % init_rel)
+            doinst.append('chmod 755 /%s' % wrapper_rel)
+            doinst.append('if [ -f /etc/rc.d/rc.local ] && ! grep -qF "/etc/rc.d/rc.%s" /etc/rc.d/rc.local; then'
+                          % pkg["name"])
+            doinst.append('  echo "[ -x /etc/rc.d/rc.%s ] && /etc/rc.d/rc.%s start" >> /etc/rc.d/rc.local'
+                          % (pkg["name"], pkg["name"]))
+            doinst.append("fi")
+
         doinst_path = os.path.join(inst, "doinst.sh")
         with open(doinst_path, "w", encoding="utf-8") as f:
             f.write("\n".join(doinst) + "\n")
