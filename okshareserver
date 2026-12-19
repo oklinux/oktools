@@ -22,7 +22,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-VERSION = '0.1.3'
+VERSION = '0.1.4'
 
 # ---------------- ED2K / eMule ----------------
 ED2K_TSIZE = 9728000
@@ -1430,18 +1430,19 @@ class UtpConnection:
         self.lock = threading.RLock()
         self.cond = threading.Condition(self.lock)
         if role == 'server':
-            self.send_id = peer_conn_id
-            self.recv_id = (peer_conn_id + 1) & 0xffff
-            self.seq = random.randint(1, 65535)
-        else:
             self.send_id = (peer_conn_id + 1) & 0xffff
             self.recv_id = peer_conn_id
+            self.seq = random.randint(1, 65535)
+        else:
+            self.send_id = peer_conn_id
+            self.recv_id = (peer_conn_id + 1) & 0xffff
             self.seq = 1
         self.ack = peer_seq
         self.expected = (peer_seq + 1) & 0xffff
         self.recv_data = bytearray()
         self.recv_pending = {}
         self.unacked = {}
+        self.established = False
         self.last_seen = time.time()
         self._sender = threading.Thread(target=self._sender_loop, daemon=True)
         self._sender.start()
@@ -1505,13 +1506,16 @@ class UtpConnection:
     def peername(self):
         return self.addr
 
-    def handle_packet(self, ptype, seq, ack, payload):
+    def handle_packet(self, ptype, seq, ack, payload, addr=None):
         self.last_seen = time.time()
+        if addr:
+            self.addr = addr
         if ptype in (UTP_FIN, UTP_RESET):
             self.close()
             return
         if ptype == UTP_STATE:
             with self.lock:
+                self.established = True
                 for old in list(self.unacked):
                     if self._seq_le(old, ack):
                         self.unacked.pop(old, None)
@@ -1561,6 +1565,8 @@ class UtpConnection:
                 return
             self.closed = True
             self.cond.notify_all()
+        if self.listener is not None:
+            self.listener.detach(self)
         try:
             self.send_packet(UTP_FIN)
         except OSError:
@@ -1574,6 +1580,7 @@ class UtpListener:
         self.on_conn = on_conn
         self.verbose = verbose
         self.conns = {}
+        self.out_conns = {}
         self.closed = False
         self.transport = transport
         if transport is not None:
@@ -1622,15 +1629,16 @@ class UtpListener:
         if ptype == UTP_SYN:
             conn = UtpConnection(self, addr, connid, seq, 'server', self.verbose)
             self.conns[conn.recv_id] = conn
+            self.conns[conn.send_id] = conn
             self.send_packet_state(conn)
             if self.on_conn:
                 threading.Thread(target=self.on_conn, args=(conn, addr),
                                  daemon=True).start()
             return True
-        conn = self.conns.get(connid)
+        conn = self.out_conns.get(connid) or self.conns.get(connid)
         if conn is None:
             return False
-        conn.handle_packet(ptype, seq, ack, payload)
+        conn.handle_packet(ptype, seq, ack, payload, addr)
         return True
 
     def _loop(self):
@@ -1645,6 +1653,45 @@ class UtpListener:
 
     def send_packet_state(self, conn):
         conn.send_packet(UTP_STATE, ack=conn.ack, seq=conn.seq)
+
+    def detach(self, conn):
+        for table in (self.conns, self.out_conns):
+            for key in (conn.recv_id, conn.send_id):
+                if table.get(key) is conn:
+                    table.pop(key, None)
+
+    def connect(self, addr, timeout=5, span=16):
+        if not addr or not addr[1] or ':' in addr[0]:
+            return None
+        host, target_port = addr[0], int(addr[1])
+        connid = random.randint(0, 0xffff)
+        conn = UtpConnection(self, addr, connid, 1, role='client',
+                             verbose=self.verbose)
+        self.out_conns[conn.recv_id] = conn
+        self.out_conns[conn.send_id] = conn
+        ports = [target_port]
+        for d in range(1, int(span) + 1):
+            if target_port + d <= 65535:
+                ports.append(target_port + d)
+            if target_port - d > 0:
+                ports.append(target_port - d)
+        syn = conn._build(UTP_SYN)
+        deadline = time.time() + timeout
+        try:
+            while time.time() < deadline and not conn.established:
+                for port in ports:
+                    try:
+                        self.sock.sendto(syn, (host, port))
+                    except OSError:
+                        pass
+                with conn.lock:
+                    conn.cond.wait(min(0.2, max(0, deadline - time.time())))
+            if conn.established:
+                return conn
+            return None
+        finally:
+            if not conn.established:
+                conn.close()
 
     def close(self):
         self.closed = True
@@ -1769,18 +1816,26 @@ class UdpTransport(object):
             except Exception:
                 continue
 
-    def punch(self, addr, count=3, gap=0.08):
+    def punch(self, addr, count=3, gap=0.02, span=16):
         if not addr or not addr[1]:
             return
         if ':' in addr[0] and self.family != 6:
             return
+        host, target_port = addr[0], int(addr[1])
         self._seq += 1
         pkt = b'OKRP' + bytes([1]) + struct.pack('>II', self._seq, 0)
+        ports = [target_port]
+        for d in range(1, int(span) + 1):
+            if target_port + d <= 65535:
+                ports.append(target_port + d)
+            if target_port - d > 0:
+                ports.append(target_port - d)
         for _ in range(count):
-            try:
-                self.sock.sendto(pkt, addr)
-            except OSError:
-                return
+            for port in ports:
+                try:
+                    self.sock.sendto(pkt, (host, port))
+                except OSError:
+                    return
             time.sleep(gap)
 
     def close(self):
@@ -2262,6 +2317,7 @@ class BTClient(object):
         self.ext = {}
         self.have = set()
         self.peers = []
+        self.active_peers = set()
         self._serve_sock = None
         self.lsd = None
         self.seed_secs = seed_secs
@@ -2535,6 +2591,66 @@ class BTClient(object):
             self.pfail.pop(p, None)
             self.dead.discard(p)
 
+    def _init_utp(self):
+        if not self.use_utp:
+            return
+        self._init_udp()
+        if self.udp4 is None or self.utp is not None:
+            return
+        try:
+            self.utp = UtpListener(self.port, self._serve_conn, self.verbose,
+                                   transport=self.udp4)
+            self.utp_remove = self.udp4.add_raw_listener(self.utp.handle_raw)
+        except Exception:
+            self.utp = None
+
+    def _connect_utp(self, peer, timeout=5):
+        if not self.use_utp or not peer or ':' in peer[0]:
+            return None
+        self._init_utp()
+        if self.utp is None:
+            return None
+        return self.utp.connect(peer, timeout=timeout)
+
+    def _seed_one_peer(self, peer):
+        conn = None
+        try:
+            conn = self._connect_utp(peer)
+            if conn is not None:
+                if self.verbose:
+                    print('  μTP/UDP 对端 %s:%d 已连接' % peer)
+                self._serve_conn(conn, conn.addr)
+                return
+            if not self.punch_enabled:
+                return
+            sock = socket.create_connection(peer, timeout=4)
+            self._serve_conn(sock, peer)
+        except Exception:
+            pass
+        finally:
+            self.active_peers.discard(peer)
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def _seed_peer_watch(self):
+        while not self._stop:
+            with self.lock:
+                peers = list(self.peers)
+                active = len(self.active_peers)
+            for p in peers:
+                if self._stop:
+                    break
+                with self.lock:
+                    if p in self.active_peers or len(self.active_peers) >= 16:
+                        continue
+                    self.active_peers.add(p)
+                threading.Thread(target=self._seed_one_peer, args=(p,),
+                                 daemon=True).start()
+            time.sleep(10)
+
     # ---------- 被动监听 / 做种 ----------
     def start_serve(self):
         for p in range(self.port, self.port + 8):
@@ -2570,19 +2686,16 @@ class BTClient(object):
         t = threading.Thread(target=self._accept_loop)
         t.daemon = True
         t.start()
+        w = threading.Thread(target=self._seed_peer_watch)
+        w.daemon = True
+        w.start()
         if self.use_utp:
-            try:
-                self._init_udp()
-                self.utp = UtpListener(self.port, self._serve_conn, self.verbose,
-                                       transport=self.udp4)
-                if self.udp4 is not None:
-                    self.utp_remove = self.udp4.add_raw_listener(
-                        self.utp.handle_raw)
+            self._init_utp()
+            if self.utp is not None:
                 if self.verbose:
                     print('  μTP/UDP 监听 %d 端口' % self.utp.port)
-            except Exception as e:
-                if self.verbose:
-                    print('  μTP 监听启动失败: %s' % e)
+            elif self.verbose:
+                print('  μTP 监听启动失败: UDP 端点不可用')
         if self.verbose:
             print('  监听 %d 端口，可被其它客户端连入' % self.port)
         return True
@@ -3598,6 +3711,7 @@ class ShareServer:
         self._ed2k_reported = False
         self.ed_server = None
         self.kad = None
+        self._ed_hash_thread = None
         self._stop = False
         self._lock = threading.Lock()
 
@@ -3674,32 +3788,56 @@ class ShareServer:
     def load_ed2k(self):
         catalog = {}
         self.ed_server = EdShareServer(catalog, self.ed2k_port, None, self.verbose)
-        self.refresh_ed2k()
+        self.ensure_kad()
+        self._start_ed_hash_worker()
+
+    def _start_ed_hash_worker(self):
+        if self.ed_server is None or self._ed_hash_thread is not None:
+            return
+        t = threading.Thread(target=self._ed_hash_worker, daemon=True)
+        self._ed_hash_thread = t
+        t.start()
+
+    def _ed_hash_worker(self):
+        while not self._stop:
+            pending = []
+            try:
+                for p in ed2k_scan_share(self.share_dir, self.verbose,
+                                          self.max_file_size):
+                    if p not in self.ed2k_paths:
+                        pending.append(p)
+            except Exception as e:
+                if self.verbose:
+                    print('eD2K 扫描失败: %s' % e)
+                pending = []
+            for p in pending:
+                if self._stop:
+                    break
+                info = self.ed_server.add_file(p)
+                if info is not None:
+                    self.ed2k_paths[p] = info
+                    if self.kad:
+                        try:
+                            h = next(h for h, v in self.ed_server.catalog.items()
+                                     if v is info)
+                            self.kad.publish_source(h.hex(), info['name'],
+                                                    info['size'])
+                            self.published_hashes.add(h)
+                        except Exception:
+                            pass
+            if not self._ed2k_reported or self.verbose:
+                print('eD2K 共享 %d 个文件，TCP %d' % (
+                    len(self.ed_server.catalog), self.ed_server.tcp_port))
+            self._ed2k_reported = True
+            for _ in range(min(10, self.rescan_interval)):
+                if self._stop:
+                    return
+                time.sleep(1)
 
     def refresh_ed2k(self):
         if self.ed_server is None:
             return
-        for p in ed2k_scan_share(self.share_dir, self.verbose,
-                                  self.max_file_size):
-            if p in self.ed2k_paths:
-                continue
-            info = self.ed_server.add_file(p)
-            if info is not None:
-                self.ed2k_paths[p] = info
-        self.ensure_kad()
-        if self.kad:
-            for h, info in self.ed_server.catalog.items():
-                if h in self.published_hashes:
-                    continue
-                try:
-                    self.kad.publish_source(h.hex(), info['name'], info['size'])
-                    self.published_hashes.add(h)
-                except Exception:
-                    pass
-        if not self._ed2k_reported or self.verbose:
-            print('eD2K 共享 %d 个文件，TCP %d' % (
-                len(self.ed_server.catalog), self.ed_server.tcp_port))
-        self._ed2k_reported = True
+        self._start_ed_hash_worker()
 
     def republish_ed2k(self):
         if not self.kad or not self.ed_server:
