@@ -22,7 +22,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-VERSION = '0.1.8'
+VERSION = '0.1.9'
 
 # ---------------- ED2K / eMule ----------------
 ED2K_TSIZE = 9728000
@@ -2549,6 +2549,29 @@ class BTClient(object):
             d[b'metadata_size'] = metadata_size
         sock.sendall(_bt_msg(sock, 20, b'\x00' + bencode(d)))
 
+    def _serve_metadata_request(self, sock, payload):
+        if not self.info_raw:
+            return
+        try:
+            d, _ = bdecode(payload[1:])
+        except Exception:
+            return
+        if not isinstance(d, dict):
+            return
+        msg_type = int(d.get(b'msg_type', 0))
+        piece = int(d.get(b'piece', 0))
+        total = len(self.info_raw)
+        count = (total + 16383) // 16384
+        if msg_type != 0:
+            return
+        if piece < 0 or piece >= count:
+            resp = {b'msg_type': 2, b'piece': piece}
+            sock.sendall(_bt_msg(sock, 20, b'\x01' + bencode(resp)))
+            return
+        chunk = self.info_raw[piece * 16384:(piece + 1) * 16384]
+        resp = {b'msg_type': 1, b'piece': piece, b'total_size': total}
+        sock.sendall(_bt_msg(sock, 20, b'\x01' + bencode(resp) + chunk))
+
     def _handle_ext(self, sock, payload):
         if not payload:
             return
@@ -2559,6 +2582,10 @@ class BTClient(object):
                 return
             if isinstance(d, dict):
                 self.ext[sock] = d
+            return
+        # 我方通告的 ut_metadata 协议 ID 固定为 1。
+        if payload[0] == 1:
+            self._serve_metadata_request(sock, payload)
             return
         d = self.ext.get(sock) or {}
         m = d.get(b'm') or {}
@@ -2747,29 +2774,17 @@ class BTClient(object):
                         conn.sendall(_bt_msg(conn, 7, struct.pack('>II', idx, begin)
                                              + data[begin:begin + length]))
                 elif mid == 20 and payload:
-                    if payload[0] == 0:
-                        self._handle_ext(conn, payload)
-                        remote = (self.ext.get(conn) or {}).get(b'm') or {}
-                        pid = remote.get(b'ut_pex')
-                        if pid and self.peers:
-                            compact = b''.join(
-                                socket.inet_aton(ip) + struct.pack('>H', prt)
-                                for ip, prt in self.peers[:20] if prt < 65536)
-                            if compact:
-                                conn.sendall(_bt_msg(conn, 20, bytes([pid]) + bencode(
-                                    {b'added': compact,
-                                     b'added.f': bytes([0]) * (len(compact) // 6)})))
-                    elif self.info_raw:
-                        try:
-                            d, _ = bdecode(payload[1:])
-                        except Exception:
-                            continue
-                        if d.get(b'msg_type') == 0:
-                            pi = int(d.get(b'piece', 0))
-                            chunk = self.info_raw[pi * 16384:(pi + 1) * 16384]
-                            resp = {b'msg_type': 1, b'piece': pi,
-                                    b'total_size': len(self.info_raw)}
-                            conn.sendall(_bt_msg(conn, 20, b'\x01' + bencode(resp) + chunk))
+                    self._handle_ext(conn, payload)
+                    remote = (self.ext.get(conn) or {}).get(b'm') or {}
+                    pid = remote.get(b'ut_pex')
+                    if pid and self.peers:
+                        compact = b''.join(
+                            socket.inet_aton(ip) + struct.pack('>H', prt)
+                            for ip, prt in self.peers[:20] if prt < 65536)
+                        if compact:
+                            conn.sendall(_bt_msg(conn, 20, bytes([pid]) + bencode(
+                                {b'added': compact,
+                                 b'added.f': bytes([0]) * (len(compact) // 6)})))
         except Exception:
             pass
         finally:
