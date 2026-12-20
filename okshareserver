@@ -22,7 +22,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-VERSION = '0.1.9'
+VERSION = '0.1.10'
 
 # ---------------- ED2K / eMule ----------------
 ED2K_TSIZE = 9728000
@@ -3592,10 +3592,12 @@ def magnet_link(meta):
         if isinstance(tier, list):
             for u in tier:
                 add_tr(u)
-    q = [('xt', 'urn:btih:' + ih), ('dn', name)]
+    # xt 是 URN，冒号不能按普通查询值编码，否则部分客户端会解析不出 infohash/文件名。
+    parts = ['xt=urn:btih:' + ih,
+             'dn=' + urllib.parse.quote(name, safe='')]
     for u in tr:
-        q.append(('tr', u))
-    return 'magnet:?' + urllib.parse.urlencode(q)
+        parts.append('tr=' + urllib.parse.quote(u, safe=''))
+    return 'magnet:?' + '&'.join(parts)
 
 
 class BTSeeder:
