@@ -22,7 +22,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-VERSION = '0.1.10'
+VERSION = '0.1.11'
 
 # ---------------- ED2K / eMule ----------------
 ED2K_TSIZE = 9728000
@@ -2191,6 +2191,7 @@ class LSD(object):
         self.cb = None
         self.closed = False
         self.sock = None
+        self.cookie = os.urandom(4).hex()
 
     def start(self, cb):
         self.cb = cb
@@ -2218,7 +2219,7 @@ class LSD(object):
     def _announce(self):
         msg = ('BT-SEARCH * HTTP/1.1\r\nHost: 239.192.152.143:6771\r\n'
                'Port: %d\r\nInfohash: %s\r\ncookie: %s\r\n\r\n'
-               % (self.bt_port, self.ih, os.urandom(4).hex()))
+               % (self.bt_port, self.ih, self.cookie))
         for dest in (self.GROUP, ('127.0.0.1', 6771)):
             try:
                 self.sock.sendto(msg.encode(), dest)
@@ -2236,7 +2237,7 @@ class LSD(object):
             txt = data.decode('latin-1')
             if not txt.startswith('BT-SEARCH'):
                 continue
-            port, ih = 0, ''
+            port, ih, cookie = 0, '', ''
             for line in txt.split('\r\n')[1:]:
                 if ':' not in line:
                     continue
@@ -2246,10 +2247,16 @@ class LSD(object):
                     port = int(v) if v.isdigit() else 0
                 elif k == 'infohash':
                     ih = v.lower()
+                elif k == 'cookie':
+                    cookie = v.lower()
+            # 组播会把本机发出的通告回环给自己，用自己的 cookie 直接丢弃，避免自激循环。
+            if cookie and cookie == self.cookie:
+                continue
             if ih == self.ih and port and self.cb:
                 self.cb((addr[0], port))
                 msg = ('BT-SEARCH * HTTP/1.1\r\nHost: 239.192.152.143:6771\r\n'
-                       'Port: %d\r\nInfohash: %s\r\n\r\n' % (self.bt_port, self.ih))
+                       'Port: %d\r\nInfohash: %s\r\ncookie: %s\r\n\r\n'
+                       % (self.bt_port, self.ih, self.cookie))
                 for dest in (self.GROUP, addr):
                     try:
                         self.sock.sendto(msg.encode(), dest)
@@ -2599,15 +2606,32 @@ class BTClient(object):
                 for p in _unpack_peers(added):
                     self._add_peer(p)
 
+    def _local_addrs(self):
+        ips = getattr(self, '_local_ip_cache', None)
+        if ips is not None:
+            return ips
+        ips = {'127.0.0.1', '::1', '::ffff:127.0.0.1'}
+        try:
+            for info in socket.getaddrinfo(socket.gethostname(), None):
+                ips.add(info[4][0])
+        except OSError:
+            pass
+        for fam, dst in ((socket.AF_INET, ('8.8.8.8', 80)),
+                         (socket.AF_INET6, ('2001:4860:4860::8888', 80))):
+            try:
+                s = socket.socket(fam, socket.SOCK_DGRAM)
+                s.connect(dst)
+                ips.add(s.getsockname()[0])
+                s.close()
+            except OSError:
+                pass
+        self._local_ip_cache = ips
+        return ips
+
     def _is_self(self, p):
         if p[1] != self.port:
             return False
-        if p[0] in ('127.0.0.1', '::1', '::ffff:127.0.0.1'):
-            return True
-        try:
-            return p[0] == socket.gethostbyname(socket.gethostname())
-        except OSError:
-            return False
+        return p[0] in self._local_addrs()
 
     def _add_peer(self, p):
         if self._is_self(p):
