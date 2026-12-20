@@ -22,7 +22,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-VERSION = '0.1.6'
+VERSION = '0.1.7'
 
 # ---------------- ED2K / eMule ----------------
 ED2K_TSIZE = 9728000
@@ -3618,13 +3618,18 @@ class BTSeeder:
         c = self.client
         if not c.start_serve():
             return False
+        # UDP tracker 响应需要先有 UDP 读线程（复用 DHTNode 的接收循环），
+        # 必须在 announce() 之前启动，否则首个 UDP 通告必然超时。
+        need_udp_reader = c.use_dht or any(
+            u.startswith('udp://') for u in c.announce_urls)
+        if need_udp_reader:
+            c._start_dht()
         try:
             c.peers = c.announce() if c.announce_urls else []
         except Exception as e:
             if c.verbose:
                 print('  tracker 通告失败: %s' % e)
         if c.use_dht:
-            c._start_dht()
             for node in c.dht:
                 try:
                     node.bootstrap()
