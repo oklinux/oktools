@@ -22,7 +22,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-VERSION = '0.1.7'
+VERSION = '0.1.8'
 
 # ---------------- ED2K / eMule ----------------
 ED2K_TSIZE = 9728000
@@ -2827,7 +2827,9 @@ class BTClient(object):
         pu = urllib.parse.urlparse(url)
         host, port = pu.hostname, pu.port or 6969
         try:
-            af = socket.getaddrinfo(host, port, 0, socket.SOCK_DGRAM)[0][0]
+            infos = socket.getaddrinfo(host, port, 0, socket.SOCK_DGRAM)
+            af = (socket.AF_INET if any(i[0] == socket.AF_INET for i in infos)
+                  else infos[0][0])
         except OSError:
             af = socket.AF_INET
         self._init_udp()
@@ -2860,7 +2862,8 @@ class BTClient(object):
                         return raw_q.get(timeout=timeout)
                     except Empty:
                         raise socket.timeout
-                return sock.recvfrom(4096)
+                data, addr = sock.recvfrom(4096)
+                return addr, data
 
             for _ in range(2):
                 sock.sendto(struct.pack('>QII', 0x41727101980, 0, tid), (host, port))
