@@ -1669,6 +1669,7 @@ ED2K_TSIZE = 9728000
 ED2K_BSIZE = 18432
 ED2K_SERVERLIST = 'http://upd.emule-security.org/server.met'
 ED2K_STAG = 0x15
+ED2K_WIN = 552960 * 4  # 单次 REQUESTPARTS 区间（高延迟链路下放大窗口，约 2.1MB）
 
 
 _MD4_MODE = None
@@ -2366,11 +2367,14 @@ class _EdPeer:
             t0 = time.time()
             while time.time() - t0 < timeout:
                 proto, op, pl = self.ed.recv_pkt(max(1, timeout - 1))
-                if proto == 0xe3 and op == 0x52 and len(pl) >= 2:
-                    n = struct.unpack('<H', pl[:2])[0]
+                # OP_HASHSETANSWER: <文件 hash 16><count 2><分片 hash 16*n>
+                if proto == 0xe3 and op == 0x52 and len(pl) >= 18:
+                    n = struct.unpack('<H', pl[16:18])[0]
+                    if len(pl) < 18 + n * 16:
+                        break
                     hs = []
                     for i in range(n):
-                        hs.append(pl[2 + i * 16:2 + (i + 1) * 16])
+                        hs.append(pl[18 + i * 16:18 + (i + 1) * 16])
                     self.have_parts = hs
                     break
             if self.have_parts is None:
@@ -2684,8 +2688,8 @@ def run_ed2k(link, out=None, threads=4, timeout=10, verbose=False,
     windows = []
     for pi in range(nparts):
         plen = min(ED2K_TSIZE, size - pi * ED2K_TSIZE)
-        for off in range(0, plen, 552960):
-            windows.append([pi, off, min(off + 552960, plen)])
+        for off in range(0, plen, ED2K_WIN):
+            windows.append([pi, off, min(off + ED2K_WIN, plen)])
     win_lock = threading.Lock()
 
     def first_missing_in(pi, off, end):
@@ -2719,9 +2723,10 @@ def run_ed2k(link, out=None, threads=4, timeout=10, verbose=False,
                     off = first_missing_in(pi, woff, wend)
                     if off < 0:
                         break
-                    end = min(off + 552960, wend)
+                    end = min(off + ED2K_WIN, wend)
                     edp.send_request([(base + off, base + end)])
-                    got = edp.drain(3, [(base + off, base + end)])
+                    got = edp.drain(max(3, (end - off) / 204800.0),
+                                    [(base + off, base + end)])
                     if not got:
                         idle += 1
                         if idle >= 3:
