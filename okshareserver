@@ -24,7 +24,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-VERSION = '0.1.17'
+VERSION = '0.1.18'
 
 # ---------------- ED2K / eMule ----------------
 ED2K_TSIZE = 9728000
@@ -353,6 +353,13 @@ KAD_PUBLISH_SOURCE_REQ = 0x44
 KAD_PUBLISH_RES = 0x4B
 KAD_PING = 0x60
 KAD_PONG = 0x61
+KAD_HELLO_RES_ACK = 0x22
+KAD_PACKED_PROTO = 0xE5
+KAD_VER = 8
+KAD_CRYPT_MAGIC = 0x395F2EC1
+KAD_CRYPT_FORBIDDEN = (0xC5, 0xE5, 0xE4, 0xA3, 0xB2, 0xD4)
+KAD_TAG_KADMISCOPTIONS = 0xF2
+KAD_KADMISCOPTIONS_REQ_ACK = 0x04
 KAD_SEARCH_TOLERANCE = 16777216   # eMule/aMule SEARCHTOLERANCE = 2^24
 ED2K_NODES_URL = 'https://upd.emule-security.org/nodes.dat'
 
@@ -366,6 +373,73 @@ KAD_TAG_SOURCEIP = 0xFE
 
 def _kad_pkt(op, pl):
     return bytes([KAD_PROTO, op]) + pl
+
+
+def _kad_rc4_crypt(key, data):
+    """标准 RC4（KSA + PRGA），key 为 16 字节 MD5。"""
+    S = list(range(256))
+    j = 0
+    kl = len(key)
+    for i in range(256):
+        j = (j + S[i] + key[i % kl]) & 0xff
+        S[i], S[j] = S[j], S[i]
+    out = bytearray(len(data))
+    x = y = 0
+    for i, b in enumerate(data):
+        x = (x + 1) & 0xff
+        y = (y + S[x]) & 0xff
+        S[x], S[y] = S[y], S[x]
+        out[i] = b ^ S[(S[x] + S[y]) & 0xff]
+    return bytes(out)
+
+
+def _kad_obf(pkt, target_id=None, recv_key=0, sender_key=0):
+    """Kad2 混淆封装（aMule/eMule EncryptedDatagramSocket 兼容）。
+    target_id 给定时走 NodeID 路径（key=MD5(目标 KadID + rand2)，b0 低 2 位=0）；
+    否则用 recv_key 走 receiver-key 路径（key=MD5(LE(recv_key)+rand2)，b0 低位=2）。
+    头部: b0 + rand2(2) + RC4(magic4 + padlen1(0) + rvk4 + svk4 + pkt)。"""
+    rand2 = os.urandom(2)
+    if target_id is not None:
+        km = bytes(target_id) + rand2
+        recv_path = False
+    elif recv_key:
+        km = struct.pack('<I', recv_key & 0xffffffff) + rand2
+        recv_path = True
+    else:
+        return pkt
+    key = hashlib.md5(km).digest()
+    while True:
+        b0 = os.urandom(1)[0]
+        b0 = ((b0 & 0xfe) | 0x02) if recv_path else (b0 & 0xfc)
+        if b0 not in KAD_CRYPT_FORBIDDEN:
+            break
+    plain = (struct.pack('<I', KAD_CRYPT_MAGIC) + b'\x00' +
+             struct.pack('<II', recv_key & 0xffffffff,
+                         sender_key & 0xffffffff) + pkt)
+    return bytes([b0]) + rand2 + _kad_rc4_crypt(key, plain)
+
+
+def _kad_deobf(data, own_id, verify_key=0):
+    """尝试解密收到的混淆 Kad 包：先用本机 KadID（NodeID 路径），再用本机
+    udpVerifyKey（receiver-key 路径）。成功返回 (proto, opcode, payload, rvk, svk)。"""
+    if len(data) < 12:
+        return None
+    rand2 = data[1:3]
+    cands = [bytes(own_id) + rand2]
+    if verify_key:
+        cands.append(struct.pack('<I', verify_key & 0xffffffff) + rand2)
+    magic = struct.pack('<I', KAD_CRYPT_MAGIC)
+    for km in cands:
+        plain = _kad_rc4_crypt(hashlib.md5(km).digest(), data[3:])
+        if plain[:4] != magic:
+            continue
+        off = 5 + plain[4]
+        if len(plain) < off + 10:
+            continue
+        rvk, svk = struct.unpack('<II', plain[off:off + 8])
+        body = plain[off + 8:]
+        return body[0], body[1], body[2:], rvk, svk
+    return None
 
 
 def _kad_tag_int8(tid, val):
@@ -561,6 +635,11 @@ class EdKadNode:
         self.lock = threading.Lock()
         self.pending = {}
         self.closed = False
+        self.udp_verify_key = (struct.unpack('<I', os.urandom(4))[0] |
+                               0x80000001)
+        self.peer_udp_keys = {}   # addr -> 对端 senderVerifyKey（其 HELLO_RES 的 svk）
+        self.kad_accepted = {}    # addr -> 对端 HELLO_RES 带请求ACK 的时间（暂收进路由表）
+        self.kad_verified = {}    # addr -> 完成 ACK+二次HELLO 握手的时间
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
@@ -590,6 +669,62 @@ class EdKadNode:
         except OSError:
             pass
 
+    def _send_enc(self, op, pl, addr, target_id=None, recv_key=0):
+        """发送 Kad2 混淆加密包（rk=0 的明文兼容路径不走这里）。"""
+        try:
+            self.sock.sendto(_kad_obf(_kad_pkt(op, pl), target_id=target_id,
+                                      recv_key=recv_key,
+                                      sender_key=self.udp_verify_key), addr)
+        except OSError:
+            pass
+
+    def _hello_payload(self):
+        return (self.node_id + struct.pack('<H', self.tcp_port) +
+                bytes([KAD_VER, 0]))
+
+    def _hello_res_payload(self):
+        tags = (_kad_tag_int16(KAD_TAG_SOURCEUPORT, self.udp_port & 0xffff) +
+                _kad_tag_int8(KAD_TAG_KADMISCOPTIONS,
+                              KAD_KADMISCOPTIONS_REQ_ACK))
+        return (self.node_id + struct.pack('<H', self.tcp_port) +
+                bytes([KAD_VER, 2]) + tags)
+
+    def _kad_handshake_from_hello_res(self, pl, addr, svk=0):
+        """处理对端 HELLO_RES：若对端带 KADMISCOPTIONS 请求ACK 且给出其
+        senderVerifyKey(svk)，按 Kad2 混淆握手回 HELLO_RES_ACK（receiver-key
+        路径），随后再发一次带 rvk 的 HELLO_REQ，促使对端走更新分支把本节点
+        从新联系人(m_type=3, 未验证) 升级进路由表(m_type=2, IP已验证)。"""
+        if len(pl) < 20:
+            return
+        nid = pl[:16]
+        tcp = struct.unpack('<H', pl[16:18])[0]
+        ver = pl[18]
+        ntags = pl[19]
+        self.add_contact(addr, nid, tcp, max(ver, 2))
+        tags, _p = _kad_read_tags(pl, 20, ntags)
+        want_ack = False
+        for tid, val in tags[:ntags]:
+            if (tid == KAD_TAG_KADMISCOPTIONS and isinstance(val, int)
+                    and (val & KAD_KADMISCOPTIONS_REQ_ACK)):
+                want_ack = True
+        key = svk
+        if not key:
+            with self.lock:
+                key = self.peer_udp_keys.get(addr, 0)
+        if not want_ack or not key:
+            return
+        with self.lock:
+            self.kad_accepted[addr] = time.time()
+        # 1) HELLO_RES_ACK: 载荷 = 本机 KadID + 0x00，receiver-key 路径
+        self._send_enc(KAD_HELLO_RES_ACK, self.node_id + b'\x00', addr,
+                       recv_key=key)
+        time.sleep(0.12)
+        # 2) 二次 HELLO_REQ: 带 rvk(=对端 svk)，触发对端更新联系人类型
+        self._send_enc(KAD_HELLO_REQ, self._hello_payload(), addr,
+                       target_id=nid, recv_key=key)
+        with self.lock:
+            self.kad_verified[addr] = time.time()
+
     def set_node_id(self, nid):
         """指定本节点 KadID（例如取共享文件 hash，使本机落在该 hash 的容差球内）。"""
         if nid and len(nid) == 16:
@@ -599,21 +734,44 @@ class EdKadNode:
         if ip:
             self.public_ip = ip
 
-    def announce_self(self, limit=64):
-        """向池中节点发 KADEMLIA2_HELLO_REQ，让对端把本节点收进路由表并回 HELLO_RES。"""
+    def announce_self(self, limit=256, sample=False):
+        """向池中节点发 Kad2 加密 KADEMLIA2_HELLO_REQ，让对端把本节点收进
+        路由表并回 HELLO_RES；对回带请求ACK 的应答节点继续走 ACK + 二次HELLO
+        握手完成验证。已握手节点优先并带 rvk 重发（保活且不被当成新联系人）。
+        sample=True 时在最近联系之外随机抽样，扩大被收录机会。"""
         with self.lock:
             items = list(self.contacts.items())
+            verified = set(self.kad_verified)
+            peer_keys = dict(self.peer_udp_keys)
         items.sort(key=lambda kv: self._xor_dist(kv[0], self.node_id))
-        cand = items[:limit]
-        hello = self.node_id + struct.pack('<H', self.tcp_port) + bytes([8, 0])
-        reqs = [(KAD_HELLO_REQ, hello, (v[0], v[1])) for _, v in cand]
+        keep = [(nid, v, peer_keys.get((v[0], v[1]), 0))
+                for nid, v in items if (v[0], v[1]) in verified]
+        rest = [(nid, v, 0) for nid, v in items
+                if (v[0], v[1]) not in verified]
+        need = max(0, limit - len(keep))
+        if sample and len(rest) > need:
+            rest = random.sample(rest, need)
+        else:
+            rest = rest[:need]
+        cand = keep + rest
+        hello = self._hello_payload()
+        reqs = []
+        for nid, v, rk in cand:
+            pkt = _kad_obf(_kad_pkt(KAD_HELLO_REQ, hello), target_id=nid,
+                           recv_key=rk, sender_key=self.udp_verify_key)
+            reqs.append((KAD_HELLO_REQ, hello, (v[0], v[1]), pkt))
         nok = 0
         for i in range(0, len(reqs), 16):
             part = reqs[i:i + 16]
-            res = self._batch(part, KAD_HELLO_RES, 1.2)
-            nok += sum(1 for x in res if x is not None)
+            res = self._batch_enc(part, KAD_HELLO_RES, 1.2)
+            for (_op, _pl, addr, _pkt), r in zip(part, res):
+                if r is not None:
+                    nok += 1
+                    self._kad_handshake_from_hello_res(r, addr)
         if self.verbose:
-            print('  KAD 已向 %d 个节点宣告自己，应答 %d 个' % (len(reqs), nok))
+            print('  KAD 已向 %d 个节点宣告自己，应答 %d 个，收录 %d 个，握手完成 %d 个'
+                  % (len(reqs), nok, len(self.kad_accepted),
+                     len(self.kad_verified)))
         return nok
 
     def _request(self, req_op, res_op, pl, addr, timeout=4):
@@ -637,17 +795,30 @@ class EdKadNode:
                 if self.closed:
                     return
                 continue
-            if len(data) < 2:
+            if len(data) < 3:
                 continue
-            proto, op = data[0], data[1]
-            if proto == 0xE5:
+            encrypted = False
+            rvk = svk = 0
+            if data[0] in (KAD_PROTO, KAD_PACKED_PROTO, 0xC5, 0xD4):
+                proto, op, raw = data[0], data[1], data[2:]
+            else:
+                # Kad2 混淆加密包：先按本机 KadID、再按本机 udpVerifyKey 解密
+                dec = _kad_deobf(data, self.node_id, self.udp_verify_key)
+                if dec is None:
+                    continue
+                proto, op, raw, rvk, svk = dec
+                encrypted = True
+                if svk:
+                    with self.lock:
+                        self.peer_udp_keys[addr] = svk
+            if proto == KAD_PACKED_PROTO:
                 # eMule/aMule 压缩 Kad 包：0xE5 + opcode + zlib(payload)
                 try:
-                    pl = zlib.decompress(data[2:])
+                    pl = zlib.decompress(raw)
                 except Exception:
                     continue
             elif proto == KAD_PROTO:
-                pl = data[2:]
+                pl = raw
             else:
                 continue
             with self.lock:
@@ -656,7 +827,7 @@ class EdKadNode:
                 item[1] = pl
                 item[0].set()
                 continue
-            self._handle_inbound(op, pl, addr)
+            self._handle_inbound(op, pl, addr, rvk, svk, encrypted)
 
     def _pack_contacts(self, contacts, limit=20):
         out = b''
@@ -672,7 +843,7 @@ class EdKadNode:
             n += 1
         return struct.pack('<H', n) + out
 
-    def _handle_inbound(self, op, pl, addr):
+    def _handle_inbound(self, op, pl, addr, rvk=0, svk=0, encrypted=False):
         if op == KAD_BOOTSTRAP_RES:
             self._parse_bootstrap_res(pl, addr)
         elif op == KAD_RES:
@@ -683,14 +854,25 @@ class EdKadNode:
                        self.node_id + struct.pack('<H', self.tcp_port) +
                        b'\x08' + self._pack_contacts(contacts, 20), addr)
         elif op == KAD_HELLO_REQ:
+            nid = b''
             if len(pl) >= 20:
                 nid = pl[:16]
                 tcp = struct.unpack('<H', pl[16:18])[0]
                 ver = pl[18]
                 self.add_contact(addr, nid, tcp, max(ver, 2))
-            self._send(KAD_HELLO_RES,
-                       self.node_id + struct.pack('<H', self.tcp_port) +
-                       b'\x08' + struct.pack('<B', 0), addr)
+            if encrypted and len(nid) == 16:
+                # 加密 HELLO_RES：rvk 回显对端 senderVerifyKey(svk)，svk=本机
+                # udpVerifyKey，标签带 UDP 端口与 KADMISCOPTIONS(请求ACK)
+                self._send_enc(KAD_HELLO_RES, self._hello_res_payload(), addr,
+                               target_id=nid, recv_key=svk)
+            else:
+                self._send(KAD_HELLO_RES,
+                           self.node_id + struct.pack('<H', self.tcp_port) +
+                           b'\x08\x00', addr)
+        elif op == KAD_HELLO_RES:
+            self._kad_handshake_from_hello_res(pl, addr)
+        elif op == KAD_HELLO_RES_ACK:
+            pass
         elif op == KAD_REQ:
             # KADEMLIA2_REQ: type(1) + target(16) + check(16)
             if len(pl) >= 17:
@@ -894,6 +1076,36 @@ class EdKadNode:
                 evs.append(ev)
         for op, pl, addr in reqs:
             self._send(op, pl, addr)
+        deadline = time.time() + timeout
+        for ev in evs:
+            remain = deadline - time.time()
+            if remain <= 0:
+                break
+            if not ev.is_set():
+                ev.wait(remain)
+        out = []
+        with self.lock:
+            for key in keys:
+                item = self.pending.pop(key, None)
+                out.append(item[1] if item else None)
+        return out
+
+    def _batch_enc(self, reqs, res_op, timeout):
+        """同 _batch，但 reqs 为 (op, pl, addr, 已封装好的原始 UDP 包)。"""
+        keys = []
+        evs = []
+        with self.lock:
+            for _op, _pl, addr, _pkt in reqs:
+                key = (addr, res_op)
+                ev = threading.Event()
+                self.pending[key] = [ev, None]
+                keys.append(key)
+                evs.append(ev)
+        for _op, _pl, addr, pkt in reqs:
+            try:
+                self.sock.sendto(pkt, addr)
+            except OSError:
+                pass
         deadline = time.time() + timeout
         for ev in evs:
             remain = deadline - time.time()
@@ -4646,8 +4858,10 @@ class ShareServer:
             self.kad.set_node_id(h)
             try:
                 n = self.kad.announce_self()
-                print('KAD 节点 ID 已对准共享文件 hash 并向 %d 个节点宣告，应答 %d'
-                      % (64, n))
+                print('KAD 节点 ID 已对准共享文件 hash 并向 %d 个节点宣告，应答 %d，'
+                      '对端收录 %d，握手完成 %d'
+                      % (256, n, len(self.kad.kad_accepted),
+                         len(self.kad.kad_verified)))
             except Exception:
                 pass
 
@@ -4678,6 +4892,7 @@ class ShareServer:
         self.load_ed2k()
         last_announce = time.time()
         last_scan = time.time()
+        last_kad_retry = time.time()
         try:
             while not self._stop:
                 for _ in range(min(10, self.rescan_interval)):
@@ -4699,6 +4914,18 @@ class ShareServer:
                         s.reannounce()
                     self.republish_ed2k()
                     last_announce = now
+                # 被收录并完成握手的节点不足 8 个时，每 90 秒随机抽样补宣告
+                if (self.kad and self.ed_pub and self.ed_pub.public_ip and
+                        len(self.kad.kad_verified) < 8 and
+                        now - last_kad_retry >= 90):
+                    last_kad_retry = now
+                    try:
+                        n = self.kad.announce_self(limit=300, sample=True)
+                        print('KAD 补宣告: 应答 %d，对端收录 %d，握手完成 %d'
+                              % (n, len(self.kad.kad_accepted),
+                                 len(self.kad.kad_verified)))
+                    except Exception:
+                        pass
         except KeyboardInterrupt:
             pass
         self.close()
