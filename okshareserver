@@ -24,7 +24,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-VERSION = '0.1.18'
+VERSION = '0.1.19'
 
 # ---------------- ED2K / eMule ----------------
 ED2K_TSIZE = 9728000
@@ -795,7 +795,7 @@ class EdKadNode:
                 if self.closed:
                     return
                 continue
-            if len(data) < 3:
+            if len(data) < 2:
                 continue
             encrypted = False
             rvk = svk = 0

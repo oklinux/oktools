@@ -35,7 +35,7 @@ packaging/
 - 安装布局：可执行文件 `/usr/bin/<工具>`（`okwebip.py` 安装为 `okwebip`，去掉 `.py`）、man 手册 `/usr/share/man/man1/<工具>.1.gz`、文档 `/usr/share/doc/<工具>/`（README + copyright）。
 - 服务型工具：`okwsh`、`okautorun`、`okwebip`、`okshareserver` 安装后自动启用并启动；`okwebip` 的监听端口和后台前缀由 `/etc/okwebip.conf`（`IPR_PORT`、`IPR_ADMIN_PATH`，默认 3099 / address）配置；`okshareserver` 的共享目录和端口由 `/etc/okshareserver.conf` 配置；`okddns-noip6`、`okddns-oray`、`mousekey` 只安装 unit / init 脚本，不自动启用：前两者需先配置 `/etc/noip.cnf` 或 `/etc/okddns-oray-<域名>.cnf`，`mousekey` 需先执行 `mousekey passwd` 修改默认密码再启用 `mouseremote`。systemd 单元在 `/usr/lib/systemd/system/`，SysV 脚本在 `/etc/init.d/`（RPM 下 `/etc/rc.d/init.d/`）。
 - 配置文件（`/etc/okautorun`、`/etc/noip.cnf`、`/etc/okwsh/config.json`、`/etc/okwebip.conf`、`/etc/okshareserver.conf`）登记为 conffile（RPM 用 `%config(noreplace)`），升级不覆盖用户修改。
-- 版本号：`okgnb` 1.5.0.c、`okrp` 0.8.2、`okwsh` 0.5.6、`okshareserver` 0.1.18、`okwebview` 0.4.1、`okpkg` 0.1.1，其余无版本字段的工具统一从 0.1.0 起。
+- 版本号：`okgnb` 1.5.0.c、`okrp` 0.8.2、`okwsh` 0.5.6、`okshareserver` 0.1.19、`okwebview` 0.4.1、`okpkg` 0.1.1，其余无版本字段的工具统一从 0.1.0 起。
 - 已构建好的全架构 deb 直接放在仓库根 `deb/` 目录；`okpkg convert` 生成的 Slackware txz 放在 `slack/` 目录。
 
 ## 工具一览
