@@ -7,6 +7,7 @@
 import argparse
 import base64
 import hashlib
+import json
 import os
 import random
 import re
@@ -23,10 +24,12 @@ import urllib.parse
 import urllib.request
 import zlib
 
-VERSION = '0.1.13'
+VERSION = '0.1.14'
 
 # ---------------- ED2K / eMule ----------------
 ED2K_TSIZE = 9728000
+ED2K_SEND_CHUNK = 184320  # eMule/aMule 按 180 KiB 块发 OP_SENDINGPART，部分客户端拒收超 2MB 的包
+ED2K_HASH_CACHE = os.path.join(os.path.expanduser('~'), '.okshareserver-ed2k-cache.json')
 ED2K_BSIZE = 18432
 ED2K_SERVERLIST = 'http://upd.emule-security.org/server.met'
 ED2K_STAG = 0x15
@@ -102,6 +105,67 @@ def ed2k_hash_file(path):
     if size and size % ED2K_TSIZE == 0:
         parts.append(_md4(b''))
     return ed2k_hash_parts(parts), size, parts
+
+
+def ed2k_cache_load():
+    try:
+        with open(ED2K_HASH_CACHE, 'r') as rf:
+            data = json.load(rf)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def ed2k_cache_save(cache):
+    try:
+        tmp = ED2K_HASH_CACHE + '.tmp'
+        with open(tmp, 'w') as wf:
+            json.dump(cache, wf)
+        os.replace(tmp, ED2K_HASH_CACHE)
+    except Exception:
+        pass
+
+
+def ed2k_extract_cached(path):
+    """分片哈希缓存命中（大小与 mtime 不变）时直接返回 (hash, size, parts)。"""
+    try:
+        ap = os.path.abspath(path)
+        st = os.stat(ap)
+    except OSError:
+        return None
+    ent = ed2k_cache_load().get(ap)
+    if not isinstance(ent, dict):
+        return None
+    if ent.get('size') != st.st_size or ent.get('mtime_ns') != st.st_mtime_ns:
+        return None
+    hh = ent.get('hash')
+    ps = ent.get('parts')
+    if not isinstance(hh, str) or not isinstance(ps, str) or len(hh) != 32:
+        return None
+    n = len(ps) // 32
+    if n < 1 or n * 32 != len(ps):
+        return None
+    try:
+        parts = [bytes.fromhex(ps[i * 32:(i + 1) * 32]) for i in range(n)]
+    except ValueError:
+        return None
+    return hh, st.st_size, parts
+
+
+def ed2k_cache_put(path, h_hex, size, parts):
+    try:
+        ap = os.path.abspath(path)
+        st = os.stat(ap)
+        cache = ed2k_cache_load()
+        cache[ap] = {
+            'size': size,
+            'mtime_ns': st.st_mtime_ns,
+            'hash': h_hex,
+            'parts': ''.join(p.hex() for p in parts),
+        }
+        ed2k_cache_save(cache)
+    except Exception:
+        pass
 
 
 ED2K_RE = re.compile(r'ed2k://\|file\|([^|]+)\|(\d+)\|([0-9a-fA-F]{32})\|', re.I)
@@ -1186,7 +1250,12 @@ class EdShareServer:
 
     def add_file(self, path, name=None):
         try:
-            h_hex, size, parts = ed2k_hash_file(path)
+            cached = ed2k_extract_cached(path)
+            if cached is not None:
+                h_hex, size, parts = cached
+            else:
+                h_hex, size, parts = ed2k_hash_file(path)
+                ed2k_cache_put(path, h_hex, size, parts)
             h = bytes.fromhex(h_hex)
             name = name or os.path.basename(path)
             self.catalog[h] = {
@@ -1221,12 +1290,12 @@ class EdShareServer:
                        struct.pack('<I', 0) + struct.pack('<H', 0))
 
     def _serve(self, conn, addr):
-        conn.settimeout(30)
+        conn.settimeout(120)
         ed = _EdSocket(conn)
         print('eD2K 客户端接入: %s:%d' % (addr[0], addr[1]))
         try:
             while not self.closed:
-                proto, op, pl = ed.recv_pkt(30)
+                proto, op, pl = ed.recv_pkt(120)
                 if proto == 0xe3:
                     if op == 0x01:
                         conn.sendall(self._hello_answer())
@@ -1263,12 +1332,17 @@ class EdShareServer:
                                 continue
                             with open(info['path'], 'rb') as rf:
                                 rf.seek(a)
-                                data = rf.read(b - a)
-                            if len(data) != b - a:
-                                continue
-                            conn.sendall(_ed_pkt(0x46, h +
-                                                 struct.pack('<I', a) +
-                                                 struct.pack('<I', b) + data))
+                                pos = a
+                                while pos < b:
+                                    n = min(ED2K_SEND_CHUNK, b - pos)
+                                    data = rf.read(n)
+                                    if len(data) != n:
+                                        break
+                                    conn.sendall(_ed_pkt(0x46, h +
+                                                         struct.pack('<I', pos) +
+                                                         struct.pack('<I', pos + n) +
+                                                         data))
+                                    pos += n
                     elif self.verbose:
                         print('  eD2K 未知操作 proto=%02x op=%02x len=%d' %
                               (proto, op, len(pl)))
