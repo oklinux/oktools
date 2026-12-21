@@ -1274,10 +1274,12 @@ def repl(backend, cookie_file=None, insecure=False):
                     rest = args[1:]
                     out = rest[0] if rest else None
                     th = int(rest[1]) if len(rest) > 1 and rest[1].isdigit() else 4
+                    via = os.environ.get('OKUDP_VIA', '') in ('1', 'yes', 'true')
                     if is_ed2k(target):
-                        run_ed2k(target, out, th)
+                        run_ed2k(target, out, th, via_okudp=via)
                     elif is_torrent(target):
-                        run_bt(target, out or '.', th, insecure, 0)
+                        run_bt(target, out or '.', th, insecure, 0,
+                               via_okudp=via)
                     else:
                         Downloader(target, out, threads=th,
                                    insecure=insecure).run()
@@ -2480,7 +2482,9 @@ class _EdPeer:
 
 def run_ed2k(link, out=None, threads=4, timeout=10, verbose=False,
              server_list=None, peers_extra=None, use_kad=True,
-             share_dir=None, tcp_port=4662, kad_port=4672, seed_secs=0):
+             share_dir=None, tcp_port=4662, kad_port=4672, seed_secs=0,
+             via_okudp=False, okudp_source=None, okudp_trackers=None,
+             okudp_rv=None):
     """ed2k:// 下载：服务器/KAD 找源、并发握手筛选 peer，再按块多线程拉取。"""
     try:
         sys.stdout.reconfigure(line_buffering=True)
@@ -2493,6 +2497,13 @@ def run_ed2k(link, out=None, threads=4, timeout=10, verbose=False,
         if ed2k_hash_file(path)[0] == fhash:
             print('已存在且校验通过: %s' % path)
             return True
+    if via_okudp:
+        src = okudp_source or os.environ.get('OKUDP_SOURCE') or 'punch'
+        urln = urllib.parse.quote(name or 'file')
+        olink = 'okudp://%s@%s/%s' % (fhash, src, urln)
+        print('ed2k 经 OKUDP 传输: %s  源 %s' % (fhash, src))
+        return bool(run_okudp(olink, out=path, verbose=verbose, timeout=timeout,
+                              rendezvous=okudp_rv, trackers=okudp_trackers))
     nparts = max(1, (size + ED2K_TSIZE - 1) // ED2K_TSIZE)
 
     servers = [] if peers_extra else ed2k_load_servers(verbose)
@@ -2847,6 +2858,15 @@ OKUDP_ACK_BYTES = OKUDP_ACK_BITS // 8
 OKUDP_REQ_CHUNK = 64
 
 
+def okudp_bt_key(infohash_bin, rel):
+    """BT 文件走 OKUDP 时的 16 字节寻址键：sha1('okudp-bt/1:'+infohash+0+rel)[:16]。"""
+    if isinstance(rel, str):
+        rel = rel.replace(os.sep, '/').replace('\\', '/').encode('utf-8')
+    else:
+        rel = bytes(rel).replace(b'\\', b'/')
+    return hashlib.sha1(b'okudp-bt/1:' + bytes(infohash_bin) + b'\0' + rel).digest()[:16]
+
+
 def _okudp_pkt(typ, session, seq, payload=b''):
     return OKUDP_HDR.pack(OKUDP_MAGIC, typ, session, seq) + payload
 
@@ -3121,7 +3141,7 @@ def okudp_parse(link):
 
 
 def run_okudp(link, out=None, verbose=False, bind=None, timeout=15,
-              rendezvous=None, trackers=None, punch=True):
+              rendezvous=None, trackers=None, punch=True, verify_hash=True):
     """OKUDP/1 下载：IPv4/IPv6 直连或打洞信令寻址，UDP 滑动窗口拉取 + eD2K 校验。"""
     try:
         sys.stdout.reconfigure(line_buffering=True)
@@ -3262,7 +3282,14 @@ def run_okudp(link, out=None, verbose=False, bind=None, timeout=15,
                 if len(data) < OKUDP_HDR.size:
                     continue
                 magic, typ, rsid, seq = OKUDP_HDR.unpack_from(data)
-                if magic != OKUDP_MAGIC or rsid != sid:
+                if magic != OKUDP_MAGIC:
+                    continue
+                if typ == OKUDP_PUNCH:
+                    add_peer(a)
+                    if verbose:
+                        print('  收到打洞探针: %s' % fmt_addr(a))
+                    continue
+                if rsid != sid:
                     continue
                 if typ == OKUDP_ERROR:
                     err_msg = data[OKUDP_HDR.size:].decode('utf-8', 'replace')
@@ -3296,9 +3323,14 @@ def run_okudp(link, out=None, verbose=False, bind=None, timeout=15,
             print('直连未通，转 STUN+tracker 打洞寻址...')
             addr = None
         ih = hashlib.sha1(b'okudp/1:' + fhash).digest()
+        def _punch_peers(ps):
+            for pp in ps:
+                if verbose:
+                    print('  打洞候选: %s' % fmt_addr(pp))
+                add_peer(pp)
         puncher = OkUdpPuncher(
             sock, [ih], trackers=trackers_spec, interval=3.0,
-            on_peers=lambda ps: [add_peer(pp) for pp in ps],
+            on_peers=_punch_peers,
             on_log=(lambda m: print('  ' + m)) if verbose else None)
         if not puncher.trackers:
             print('okudp 没有可用的打洞 UDP tracker')
@@ -3523,11 +3555,15 @@ def run_okudp(link, out=None, verbose=False, bind=None, timeout=15,
         print('分片校验失败: %s' % ','.join(map(str, bad[:20])))
         return False
     ok_hash = ed2k_hash_parts(part_hashes)
-    if ok_hash != hhex:
+    if verify_hash and ok_hash != hhex:
         print('ed2k 哈希校验失败: %s != %s' % (ok_hash, hhex))
         return False
-    print('完成: %s (%d 字节) 校验通过 %s  %.0f KB/s' % (
-        path, size, ok_hash, size / 1024.0 / max(1.0, time.time() - t_dl)))
+    if verify_hash:
+        print('完成: %s (%d 字节) 校验通过 %s  %.0f KB/s' % (
+            path, size, ok_hash, size / 1024.0 / max(1.0, time.time() - t_dl)))
+    else:
+        print('完成: %s (%d 字节) 分片 MD4 校验通过  %.0f KB/s' % (
+            path, size, size / 1024.0 / max(1.0, time.time() - t_dl)))
     return True
 
 
@@ -3711,7 +3747,8 @@ def is_torrent(target):
 def run_bt(source, out_dir='.', threads=6, insecure=False, limit_pieces=0,
            peers_extra=None, use_dht=True, seed_secs=0,
            iface=None, stun_server=None, punch=True, use_utp=True,
-           allow_tcp=False):
+           allow_tcp=False, via_okudp=False, okudp_source=None,
+           okudp_trackers=None, okudp_rv=None):
     try:
         sys.stdout.reconfigure(line_buffering=True)
     except Exception:
@@ -3737,7 +3774,9 @@ def run_bt(source, out_dir='.', threads=6, insecure=False, limit_pieces=0,
                       peers_extra=peers_extra, use_dht=use_dht,
                       seed_secs=seed_secs, iface=iface,
                       stun_server=stun_server, punch=punch,
-                      use_utp=use_utp, allow_tcp=allow_tcp)
+                      use_utp=use_utp, allow_tcp=allow_tcp,
+                      via_okudp=via_okudp, okudp_source=okudp_source,
+                      okudp_trackers=okudp_trackers, okudp_rv=okudp_rv)
     client.download()
     return 0
 
@@ -4696,8 +4735,13 @@ class BTClient(object):
                  limit_pieces=None, insecure=False, verbose=True, port=None,
                  peers_extra=None, resume=True, use_dht=True, seed_secs=0,
                  iface=None, stun_server=None, punch=True, use_utp=True,
-                 allow_tcp=False):
+                 allow_tcp=False, via_okudp=False, okudp_source=None,
+                 okudp_trackers=None, okudp_rv=None):
         self.out_dir = out_dir
+        self.via_okudp = bool(via_okudp)
+        self.okudp_source = okudp_source
+        self.okudp_trackers = okudp_trackers
+        self.okudp_rv = okudp_rv
         self.threads = max(1, int(threads))
         self.timeout = timeout
         self.limit_pieces = limit_pieces
@@ -5663,6 +5707,31 @@ class BTClient(object):
         return sorted(set(peers))
 
     # ---------- 主流程 ----------
+    def _fetch_via_okudp(self):
+        src = self.okudp_source or os.environ.get('OKUDP_SOURCE') or 'punch'
+        print('BT 经 OKUDP 传输（infohash %s，源 %s）...' % (
+            self.infohash.hex(), src))
+        for rel, foff, flen in self.files:
+            if flen <= 0:
+                continue
+            p0 = foff // self.piece_len
+            p1 = (foff + flen - 1) // self.piece_len
+            if all(i in self.have for i in range(p0, p1 + 1)):
+                continue
+            target = os.path.join(self.out_dir, rel)
+            parent = os.path.dirname(target)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            key = okudp_bt_key(self.infohash, rel).hex()
+            olink = 'okudp://%s@%s/%s' % (
+                key, src, urllib.parse.quote(os.path.basename(rel) or 'file'))
+            print('  OKUDP 拉取 %s (%d 字节)' % (rel, flen))
+            if not run_okudp(olink, out=target, verbose=self.verbose,
+                             timeout=30, rendezvous=self.okudp_rv,
+                             trackers=self.okudp_trackers,
+                             punch=True, verify_hash=False):
+                raise BTError('OKUDP 拉取失败: %s' % rel)
+
     def download(self):
         if self.magnet:
             self._fetch_metadata()
@@ -5683,6 +5752,23 @@ class BTClient(object):
                     skip += 1
             if skip:
                 print('  已有 %d/%d 个分片完整，跳过' % (skip, self.n_pieces))
+        if self.via_okudp and len(self.have) < self.n_pieces:
+            self._fetch_via_okudp()
+            self.have = set()
+            self.done = 0
+            for idx in range(self.n_pieces):
+                ln = self.piece_length(idx)
+                try:
+                    ok = hashlib.sha1(self._read_piece(idx, ln)).digest() == self.pieces[idx]
+                except Exception:
+                    ok = False
+                if ok:
+                    self.have.add(idx)
+                    self.done += ln
+            if len(self.have) < self.n_pieces:
+                raise BTError('OKUDP 传输后还有 %d 个分片未通过 SHA1 校验' % (
+                    self.n_pieces - len(self.have)))
+            print('  OKUDP 传输完成，%d 个分片全部通过校验' % self.n_pieces)
         self.queue = collections.deque(
             i for i in range(self.n_pieces) if i not in self.have)
 
@@ -5690,6 +5776,9 @@ class BTClient(object):
         print('  总大小 %s  分片 %d × %s' % (
             _human(self.total), self.n_pieces, _human(self.piece_len)))
         print('  infohash %s' % self.infohash.hex())
+        if not self.queue:
+            print('完成 %s，保存到 %s' % (self.name, os.path.abspath(self.out_dir)))
+            return self.out_dir
         self.start_serve()
         self.peers = self.announce() if self.announce_urls else []
         if self.use_dht:
@@ -5941,6 +6030,11 @@ def main():
     ap.add_argument('--no-okudp-punch', action='store_true',
                     default=os.environ.get('OKUDP_NO_PUNCH', '') in ('1', 'yes', 'true'),
                     help='禁用 okudp 打洞回退（只直连）')
+    ap.add_argument('--via-okudp', action='store_true',
+                    default=os.environ.get('OKUDP_VIA', '') in ('1', 'yes', 'true'),
+                    help='BT/电驴文件数据改走 OKUDP/1 传输（默认 punch 打洞寻址，可用 --okudp-source 指定主机）')
+    ap.add_argument('--okudp-source', default=os.environ.get('OKUDP_SOURCE', ''),
+                    help='BT/电驴经 OKUDP 传输时的目标主机，默认 punch（打洞）；可写 host:port 或 [IPv6]:port')
     ap.add_argument('--no-kad', action='store_true', help='禁用 eMule KAD UDP 发现')
     ap.add_argument('--ed2k-share-dir', help='扫描并共享该目录，同时把完成的电驴文件放入该目录')
     ap.add_argument('--ed2k-port', type=int, default=4662, help='电驴 TCP 回传端口，默认 4662')
@@ -5977,7 +6071,11 @@ def main():
                                      share_dir=args.ed2k_share_dir,
                                      tcp_port=args.ed2k_port,
                                      kad_port=args.ed2k_kad_port,
-                                     seed_secs=args.ed2k_seed) else 1
+                                     seed_secs=args.ed2k_seed,
+                                     via_okudp=args.via_okudp,
+                                     okudp_source=args.okudp_source or None,
+                                     okudp_trackers=args.okudp_trackers,
+                                     okudp_rv=args.okudp_rv or None) else 1
             if is_torrent(args.download):
                 return run_bt(args.download, args.output or '.', args.threads,
                               args.insecure, args.bt_pieces,
@@ -5986,7 +6084,11 @@ def main():
                               stun_server=args.stun_server,
                               punch=not args.no_punch,
                               use_utp=not args.no_utp,
-                              allow_tcp=args.allow_tcp)
+                              allow_tcp=args.allow_tcp,
+                              via_okudp=args.via_okudp,
+                              okudp_source=args.okudp_source or None,
+                              okudp_trackers=args.okudp_trackers,
+                              okudp_rv=args.okudp_rv or None)
             auth = tuple(args.auth.split(':', 1)) if args.auth else None
             Downloader(args.download, args.output, threads=args.threads,
                        insecure=args.insecure, auth=auth,

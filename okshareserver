@@ -24,7 +24,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-VERSION = '0.1.21'
+VERSION = '0.1.22'
 
 # ---------------- ED2K / eMule ----------------
 ED2K_TSIZE = 9728000
@@ -1966,6 +1966,15 @@ OKUDP_RTO = 0.5
 OKUDP_BURST = 32   # 每轮（约 5ms）每会话最多新发块数，防止一次性灌爆对端接收缓冲
 OKUDP_RETX_BURST = 64  # 每轮最多重传块数，避免超时块一起重发形成重传风暴
 OKUDP_REQ_CHUNK = 64   # 单个 REQ 包最多携带的区间数，保证包长小于覆盖网 MTU
+
+
+def okudp_bt_key(infohash_bin, rel):
+    """BT 文件走 OKUDP 时的 16 字节寻址键：sha1('okudp-bt/1:'+infohash+0+rel)[:16]。"""
+    if isinstance(rel, str):
+        rel = rel.replace(os.sep, '/').replace('\\', '/').encode('utf-8')
+    else:
+        rel = bytes(rel).replace(b'\\', b'/')
+    return hashlib.sha1(b'okudp-bt/1:' + bytes(infohash_bin) + b'\0' + rel).digest()[:16]
 OKUDP_PUNCH = 10   # 打洞探针，空负载
 
 # OKUDP/1 打洞信令（UDP）：'OKR1' + type u8 + payload
@@ -5407,6 +5416,8 @@ class ShareServer:
         self.torrent_paths = {}
         self.failed_torrents = {}
         self.ed2k_paths = {}
+        self.okudp_catalog = {}
+        self._bt_alias_keys = set()
         self.published_hashes = set()
         self._ed2k_reported = False
         self.ed_server = None
@@ -5475,6 +5486,39 @@ class ShareServer:
                     pass
                 with self._lock:
                     self.seeders = [x for x in self.seeders if x is not seeder]
+        self.refresh_bt_aliases()
+
+    def refresh_bt_aliases(self):
+        """把已做种 BT 种子里的每个文件按 infohash+相对路径派生键登记到 OKUDP 目录。"""
+        if self.okudp_server is None or self.ed_server is None:
+            return
+        by_path = {}
+        for info in self.ed_server.catalog.values():
+            if isinstance(info, dict) and info.get('path'):
+                by_path[os.path.realpath(info['path'])] = info
+        with self._lock:
+            seeders = list(self.seeders)
+        new_keys = {}
+        for seeder in seeders:
+            try:
+                c = seeder.client
+                ih = c.infohash
+                files = list(c.files)
+            except Exception:
+                continue
+            for rel, _off, _flen in files:
+                info = by_path.get(os.path.realpath(os.path.join(self.share_dir, rel)))
+                if info is None:
+                    continue
+                new_keys[okudp_bt_key(ih, rel)] = info
+        for k in list(self._bt_alias_keys):
+            if k not in new_keys:
+                self.okudp_catalog.pop(k, None)
+        for k, info in new_keys.items():
+            self.okudp_catalog[k] = info
+        if new_keys and new_keys.keys() != self._bt_alias_keys:
+            print('OKUDP BT 文件映射 %d 个' % len(new_keys))
+        self._bt_alias_keys = set(new_keys)
 
     def ensure_kad(self):
         if not self.use_kad or self.kad or not self.ed_server:
@@ -5492,10 +5536,12 @@ class ShareServer:
     def load_ed2k(self):
         catalog = {}
         self.ed_server = EdShareServer(catalog, self.ed2k_port, None, self.verbose)
+        self.okudp_catalog = {}
+        self._bt_alias_keys = set()
         if self.okudp_port is not None and self.okudp_port >= 0:
             try:
                 self.okudp_server = OkUdpShareServer(
-                    catalog, self.okudp_port, self.verbose,
+                    self.okudp_catalog, self.okudp_port, self.verbose,
                     rendezvous=self.okudp_rendezvous,
                     punch=self.okudp_punch, trackers=self.okudp_trackers)
                 print('OKUDP/1 回传服务已启动，UDP %d' % self.okudp_server.port)
@@ -5543,16 +5589,19 @@ class ShareServer:
                 info = self.ed_server.add_file(p)
                 if info is not None:
                     self.ed2k_paths[p] = info
-                    if self.kad:
-                        try:
-                            h = next(h for h, v in self.ed_server.catalog.items()
-                                     if v is info)
+                    try:
+                        h = next(h for h, v in self.ed_server.catalog.items()
+                                 if v is info)
+                        if self.okudp_server is not None:
+                            self.okudp_catalog[h] = info
+                        if self.kad:
                             self._kad_tune(h)
                             self.kad.publish_source(h.hex(), info['name'],
                                                     info['size'])
                             self.published_hashes.add(h)
-                        except Exception:
-                            pass
+                    except Exception:
+                        pass
+            self.refresh_bt_aliases()
             if not self._ed2k_reported or self.verbose:
                 print('eD2K 共享 %d 个文件，TCP %d' % (
                     len(self.ed_server.catalog), self.ed_server.tcp_port))

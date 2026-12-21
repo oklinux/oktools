@@ -35,7 +35,7 @@ packaging/
 - 安装布局：可执行文件 `/usr/bin/<工具>`（`okwebip.py` 安装为 `okwebip`，去掉 `.py`）、man 手册 `/usr/share/man/man1/<工具>.1.gz`、文档 `/usr/share/doc/<工具>/`（README + copyright）。
 - 服务型工具：`okwsh`、`okautorun`、`okwebip`、`okshareserver` 安装后自动启用并启动；`okwebip` 的监听端口和后台前缀由 `/etc/okwebip.conf`（`IPR_PORT`、`IPR_ADMIN_PATH`，默认 3099 / address）配置；`okshareserver` 的共享目录和端口由 `/etc/okshareserver.conf` 配置；`okddns-noip6`、`okddns-oray`、`mousekey` 只安装 unit / init 脚本，不自动启用：前两者需先配置 `/etc/noip.cnf` 或 `/etc/okddns-oray-<域名>.cnf`，`mousekey` 需先执行 `mousekey passwd` 修改默认密码再启用 `mouseremote`。systemd 单元在 `/usr/lib/systemd/system/`，SysV 脚本在 `/etc/init.d/`（RPM 下 `/etc/rc.d/init.d/`）。
 - 配置文件（`/etc/okautorun`、`/etc/noip.cnf`、`/etc/okwsh/config.json`、`/etc/okwebip.conf`、`/etc/okshareserver.conf`）登记为 conffile（RPM 用 `%config(noreplace)`），升级不覆盖用户修改。
-- 版本号：`okgnb` 1.5.0.c、`okrp` 0.8.2、`okwsh` 0.5.6、`okshareserver` 0.1.21、`okwebview` 0.4.4、`okpkg` 0.1.1，其余无版本字段的工具统一从 0.1.0 起。
+- 版本号：`okgnb` 1.5.0.c、`okrp` 0.8.2、`okwsh` 0.5.6、`okshareserver` 0.1.22、`okwebview` 0.4.6、`okpkg` 0.1.1，其余无版本字段的工具统一从 0.1.0 起。
 - 已构建好的全架构 deb 直接放在仓库根 `deb/` 目录；`okpkg convert` 生成的 Slackware txz 放在 `slack/` 目录。
 
 ## 工具一览
@@ -406,11 +406,15 @@ SSH 下使用的轻量网页工具，按场景自动选择渲染后端。四个�
 ./okwebview -d ./xxx.torrent --bind-iface eth0         # 绑定指定出口网卡
 ./okwebview -d ./xxx.torrent --stun-server stun.l.google.com:19302
 ./okwebview -d ./xxx.torrent --no-punch                 # 关闭 UDP 打洞探针
+./okwebview -d ./xxx.torrent --via-okudp -o ./download   # 文件数据走 OKUDP（默认 punch 打洞）
+./okwebview -d ./xxx.torrent --via-okudp --okudp-source [2001:db8::1]:4665
 ```
 
 支持：BEP 3 种子解析、HTTP/HTTPS 与 UDP(BEP 15) tracker、WebSocket(`ws/wss`) tracker、TCP 与最小 μTP/UDP（BEP 29）对等连接（出站默认只走 μTP/UDP，按 BEP 29 的 connection_id 方向收发，可被动接收 μTP；`--allow-tcp` 才回退 TCP，`--no-utp` 只用 TCP）、BEP 19 webseed、逐分片 SHA1 校验、多文件按目录落盘、已下载分片自动跳过续传；BEP 5 DHT（节点引导、get_peers 迭代查找、announce_peer、被动应答）；BEP 9/10 扩展协议与磁力链接取元数据；BEP 11 PEX（接收并在做种连接里下发）；BEP 14 LSD 组播发现；被动监听端口做种上传（含 bitfield、request 应答、ut_metadata 下发）。UDP 穿透层参考 okrp 的模式：DHT 与 UDP tracker 复用同一 UDP 端点，通过 STUN 探测外网映射，可选绑定出口网卡，连接 TCP peer 前发送 UDP 探针，失败后仍回退 TCP 连接。
 
 IPv6：DHT 双栈（IPv4 `nodes` + IPv6 `nodes6`，`values` 按连接族解析，v6 引导走域名 AAAA，并会用 v4 节点返回的 `nodes6` 当种子节点）；对等连接、监听端口（双栈 `::` 监听，IPv4 映射可连）、HTTP tracker 的 `peers6`、UDP tracker 按域名解析结果选 IPv4/IPv6 均支持；手动 peer 写 `[2001:db8::1]:6881` 即可。
+
+BT 走 OKUDP：`--via-okudp`（或 `OKUDP_VIA=1`）时，文件数据不再走 BT peer/μTP 协议，而是按每个文件的 16 字节键 `sha1('okudp-bt/1:' + 20字节infohash + '\0' + 相对路径)[:16]` 经 OKUDP/1 从做种端拉取（默认 `okudp://<键>@punch/<文件名>` 用 STUN+UDP tracker 打洞，也可用 `--okudp-source host:port` 指定直连地址），拉完后再逐分片做种子 SHA1 校验；多文件种子逐文件拉取。磁力链接仍先用 BT DHT/peer 取元数据，拿到元数据后再由 OKUDP 传输文件数据。
 
 已知限制：LSD 只有 IPv4 组播 239.192.152.143:6771（BEP 14 本身只有 IPv4 定义）；不做全量 DHT 爬虫；不做上传限速、不做选择性下载全部文件；WebSocket tracker 走纯文本 announce，未在真实服务上验证过；μTP 为最小实现，不含 SACK、LEDBAT 延迟拥塞控制和报文大小自适应。
 
@@ -422,7 +426,11 @@ IPv6：DHT 双栈（IPv4 `nodes` + IPv6 `nodes6`，`values` 按连接族解析�
 ./okwebview -d "ed2k://..." --ed2k-servers 1.2.3.4:4232   # 手动指定服务器
 ./okwebview -d "ed2k://..." --ed2k-share-dir /tmp/share --ed2k-seed 300
 ./okwebview --ed2k-share-dir /tmp/share --ed2k-seed 3600   # 只扫描共享目录并发布源
+./okwebview -d "ed2k://..." --via-okudp -o .              # 文件数据走 OKUDP（默认 punch 打洞）
+./okwebview -d "ed2k://..." --via-okudp --okudp-source 192.0.2.3:4665
 ```
+
+`--via-okudp`（或 `OKUDP_VIA=1`）时，电驴链接直接复用其中的 32 位 eD2K hash 作为 OKUDP 键，从共享服务端经 OKUDP/1 拉取并照常做分片 MD4 与整文件 eD2K 哈希校验；`--okudp-source` 默认 `punch`，即通过 STUN + 公共 UDP tracker 打洞寻找做种端。
 
 #### OKUDP/1 自有 UDP 传输协议
 
@@ -442,7 +450,9 @@ okwebview 与 okshareserver 之间的私有 UDP 文件传输协议：不依赖 e
 
 报文（小端）：13 字节头 `magic 'OKU1' + type u8 + session u32 + seq u32`。类型：`1 HELLO`（带 16 字节文件 hash）；`2 HELLO_ACK`（`<QIHI` 大小、块大小、文件名长度、eD2K 分片数 + 文件名）；`3 HASH_REQ`/`4 HASH_DATA`（每包 64 个分片 hash）；`5 REQ`（分片区间请求，每包 `<IHH> total,cidx,nrun` 最多 64 个 `(起始块, 块数)` 区间，服务端收齐后再调度）；`6 DATA`（seq=块号）；`7 ACK`（seq=首个缺失块，256 字节位图覆盖其后 2048 块，客户端每 0.5 秒定期回一次）；`8 DONE`；`9 ERROR`；`10 PUNCH`（打洞探针）。每轮最多重传 64 块，窗口 2048 块。服务端 okshareserver 在 `OKUDP_PORT`（默认 4665，`-1` 禁用）上监听，共享目录里的文件按 eD2K hash 寻址。
 
-打洞寻址：客户端与服务端共用同一 UDP 套接字做 STUN 映射发现（默认 `stun.cloudflare.com:3478`、`stun.l.google.com:19302`），再对每个文件用 `sha1('okudp/1:' + 16字节eD2K hash)` 作为 infohash 向 BEP15 UDP tracker（默认 `tracker.opentrackr.org:1337`、`tracker.torrent.eu.org:451`）announce；双方拿到对端公网映射地址后互发 `PUNCH` 探针并握手。也可用 `okshareserver rendezvous --port 4666 --ttl 120` 启动 OKR 信令服务（register/lookup/peer/punch 四类报文），客户端用 `?rv=` 指向它即可。服务端双栈监听 `::`（可回退 IPv4），`okshareserver serve` 默认启用打洞，`--no-okudp-punch` / `OKUDP_NO_PUNCH=1` 关闭，`--okudp-trackers off` 或 `--okudp-trackers host:port,...` 可禁用/替换 tracker。
+BT 文件映射：okshareserver 把已做种 BT 种子里的每个文件按 `sha1('okudp-bt/1:' + 20字节infohash + '\0' + 相对路径)[:16]` 派生 16 字节键，额外登记到独立的 OKUDP 目录（不写入 eD2K 目录，避免污染电驴共享与 KAD 发布），所以 BT 文件也能用同一套直连/打洞寻址拉取；客户端 `--via-okudp` 自动使用该派生键。
+
+打洞寻址：客户端与服务端共用同一 UDP 套接字做 STUN 映射发现（默认 `stun.cloudflare.com:3478`、`stun.l.google.com:19302`），再对每个文件用 `sha1('okudp/1:' + 16字节eD2K hash)` 作为 infohash 向 BEP15 UDP tracker（默认 `tracker.opentrackr.org:1337`、`tracker.torrent.eu.org:451`）announce；双方拿到对端公网映射地址后互发 `PUNCH` 探针并握手；客户端收到 `PUNCH` 探针时也会把探针的实际来源地址加入候选并回发 `HELLO`，以适配端口映射变化。也可用 `okshareserver rendezvous --port 4666 --ttl 120` 启动 OKR 信令服务（register/lookup/peer/punch 四类报文），客户端用 `?rv=` 指向它即可。服务端双栈监听 `::`（可回退 IPv4），`okshareserver serve` 默认启用打洞，`--no-okudp-punch` / `OKUDP_NO_PUNCH=1` 关闭，`--okudp-trackers off` 或 `--okudp-trackers host:port,...` 可禁用/替换 tracker。
 
 支持：自写 MD4（RFC1320）与 eD2K 哈希（分片 9728000 字节、片哈希串接再 MD4；单分片文件直接用文件 MD4）；server.met 解析（默认 upd.emule-security.org）；服务器 LOGIN 与 GET_SOURCES；客户端 HELLO、EMULEINFO、REQUESTFILENAME、SETREQFILEID/FILESTATUS、HASHSETREQUEST、STARTUPLOADREQ、REQUESTPARTS/SENDINGPART；按 FILESTATUS 位图只向该 peer 实际持有的分片要数据；多 peer 并行握手筛选（试拉一个块确认真的有数据），再按分片窗口并发拉取；多分片用 hashset 逐片 MD4 校验；已存在且校验通过的分片直接跳过（续传）。
 
