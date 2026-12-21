@@ -24,7 +24,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-VERSION = '0.1.15'
+VERSION = '0.1.16'
 
 # ---------------- ED2K / eMule ----------------
 ED2K_TSIZE = 9728000
@@ -556,6 +556,7 @@ class EdKadNode:
         self.contacts = {}
         self.published_sources = {}
         self.indexed = {}   # filehash16 -> {source_id16: {ip, tcp, udp, size, name, stype, ts}}
+        self.public_ip = ''  # 本机公网 IP（由 eD2K HighID 告知），用于回答查源时附带本机源
         self.lock = threading.Lock()
         self.pending = {}
         self.closed = False
@@ -587,6 +588,32 @@ class EdKadNode:
             self.sock.sendto(_kad_pkt(op, pl), addr)
         except OSError:
             pass
+
+    def set_node_id(self, nid):
+        """指定本节点 KadID（例如取共享文件 hash，使本机落在该 hash 的容差球内）。"""
+        if nid and len(nid) == 16:
+            self.node_id = bytes(nid)
+
+    def set_public_ip(self, ip):
+        if ip:
+            self.public_ip = ip
+
+    def announce_self(self, limit=64):
+        """向池中节点发 KADEMLIA2_HELLO_REQ，让对端把本节点收进路由表并回 HELLO_RES。"""
+        with self.lock:
+            items = list(self.contacts.items())
+        items.sort(key=lambda kv: self._xor_dist(kv[0], self.node_id))
+        cand = items[:limit]
+        hello = self.node_id + struct.pack('<H', self.tcp_port) + bytes([8, 0])
+        reqs = [(KAD_HELLO_REQ, hello, (v[0], v[1])) for _, v in cand]
+        nok = 0
+        for i in range(0, len(reqs), 16):
+            part = reqs[i:i + 16]
+            res = self._batch(part, KAD_HELLO_RES, 1.2)
+            nok += sum(1 for x in res if x is not None)
+        if self.verbose:
+            print('  KAD 已向 %d 个节点宣告自己，应答 %d 个' % (len(reqs), nok))
+        return nok
 
     def _request(self, req_op, res_op, pl, addr, timeout=4):
         key = (addr, res_op)
@@ -736,6 +763,12 @@ class EdKadNode:
         fsize = struct.unpack('<Q', pl[18:26])[0] if len(pl) >= 26 else 0
         with self.lock:
             srcs = dict(self.indexed.get(target, {}))
+            own = self.published_sources.get(target)
+            if own is not None and self.public_ip:
+                srcs.setdefault(self.node_id, {
+                    'ip': self.public_ip, 'tcp': self.tcp_port,
+                    'udp': self.udp_port, 'size': own[1], 'name': own[0],
+                    'stype': 1})
         entries = b''
         cnt = 0
         for i, (sid, info) in enumerate(srcs.items()):
@@ -993,9 +1026,11 @@ class EdKadNode:
             for res in self._batch(reqs, KAD_PUBLISH_RES, 4):
                 if res is not None and len(res) >= 16 and res[:16] == target:
                     ok += 1
-        if self.verbose:
-            print('  KAD 发布源成功 %d/%d（容差内节点 %d）' % (ok, len(targets), len(near)))
-        return ok
+        self_in_tol = (self._xor_dist(self.node_id, target) >> 96) <= KAD_SEARCH_TOLERANCE
+        print('  KAD 发布源成功 %d/%d（容差内节点 %d%s）' % (
+            ok, len(targets), len(near),
+            '，本机 KadID 在容差内可直接应答查源' if self_in_tol else ''))
+        return ok + (1 if self_in_tol else 0)
 
     def close(self):
         self.closed = True
@@ -1742,6 +1777,7 @@ class Ed2kServerPublisher:
         self.keepalive = keepalive
         self.reoffer = reoffer
         self.closed = False
+        self.public_ip = ''
         self.user_hash = os.urandom(16)
         self.servers = []
         self.next_server = 0
@@ -1910,8 +1946,9 @@ class Ed2kServerPublisher:
                     c['id'] = cid
                     c['flags'] = flags
                     c['state'] = 'ready'
+                    self.public_ip = socket.inet_ntoa(struct.pack('<I', cid))
                     print('eD2K 服务器已注册: %s:%d HighID %s' %
-                          (key[0], key[1], socket.inet_ntoa(struct.pack('<I', cid))))
+                          (key[0], key[1], self.public_ip))
                     self._send_offer(key)
                 else:
                     self._log('%s:%d 只分到 LowID %d，无法登记源，换下一台' %
@@ -4440,6 +4477,7 @@ class ShareServer:
         self.kad = None
         self.ed_pub = None
         self._ed_hash_thread = None
+        self._kad_tuned = False
         self._stop = False
         self._lock = threading.Lock()
 
@@ -4563,6 +4601,7 @@ class ShareServer:
                         try:
                             h = next(h for h, v in self.ed_server.catalog.items()
                                      if v is info)
+                            self._kad_tune(h)
                             self.kad.publish_source(h.hex(), info['name'],
                                                     info['size'])
                             self.published_hashes.add(h)
@@ -4582,15 +4621,39 @@ class ShareServer:
             return
         self._start_ed_hash_worker()
 
+    def _kad_tune(self, h):
+        """把本节点 KadID 对准首个共享文件的 hash（使其落在该 hash 的容差球内），
+        并向池中节点发 HELLO 宣告自己，让其他客户端的查找能收敛到本机。"""
+        if self.kad is None:
+            return
+        if self.ed_pub is not None and self.ed_pub.public_ip:
+            self.kad.set_public_ip(self.ed_pub.public_ip)
+        if not self._kad_tuned:
+            self._kad_tuned = True
+            self.kad.set_node_id(h)
+            try:
+                n = self.kad.announce_self()
+                print('KAD 节点 ID 已对准共享文件 hash 并向 %d 个节点宣告，应答 %d'
+                      % (64, n))
+            except Exception:
+                pass
+
     def republish_ed2k(self):
         if not self.kad or not self.ed_server:
             return
+        if self.ed_pub is not None and self.ed_pub.public_ip:
+            self.kad.set_public_ip(self.ed_pub.public_ip)
         for h, info in self.ed_server.catalog.items():
             try:
+                self._kad_tune(h)
                 self.kad.publish_source(h.hex(), info['name'], info['size'])
                 self.published_hashes.add(h)
             except Exception:
                 pass
+        try:
+            self.kad.announce_self()
+        except Exception:
+            pass
 
     def serve(self):
         for sig in (signal.SIGTERM, signal.SIGINT):
@@ -4609,6 +4672,9 @@ class ShareServer:
                         break
                     time.sleep(1)
                 now = time.time()
+                if (self.kad and self.ed_pub and self.ed_pub.public_ip
+                        and not self.kad.public_ip):
+                    self.kad.set_public_ip(self.ed_pub.public_ip)
                 if now - last_scan >= self.rescan_interval:
                     self.refresh_torrents()
                     self.refresh_ed2k()
