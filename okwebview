@@ -1671,7 +1671,45 @@ ED2K_SERVERLIST = 'http://upd.emule-security.org/server.met'
 ED2K_STAG = 0x15
 
 
+_MD4_MODE = None
+
+
+def _md4_openssl(msg):
+    for args in (['-provider', 'legacy', '-provider', 'default'], []):
+        p = subprocess.run(['openssl', 'dgst', '-md4'] + args + ['-binary'],
+                           input=msg, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL)
+        if p.returncode == 0 and len(p.stdout) == 16:
+            return p.stdout
+    raise OSError('openssl md4 不可用')
+
+
 def _md4(msg):
+    """MD4：优先 hashlib（C 实现），其次 openssl 命令行，最后纯 Python。"""
+    global _MD4_MODE
+    if _MD4_MODE is None:
+        try:
+            hashlib.new('md4', b'')
+            _MD4_MODE = 'hashlib'
+        except Exception:
+            try:
+                if _md4_openssl(b'abc').hex() == 'a448017aaf21d8525fc10ae87aa6729d':
+                    _MD4_MODE = 'openssl'
+                else:
+                    _MD4_MODE = 'python'
+            except Exception:
+                _MD4_MODE = 'python'
+    if _MD4_MODE == 'hashlib':
+        return hashlib.new('md4', msg).digest()
+    if _MD4_MODE == 'openssl':
+        try:
+            return _md4_openssl(msg)
+        except Exception:
+            pass
+    return _md4_python(msg)
+
+
+def _md4_python(msg):
     """纯 Python MD4（RFC1320）。"""
     def rotl(x, n):
         x &= 0xffffffff
@@ -2367,10 +2405,13 @@ class _EdPeer:
                                 b''.join(struct.pack('<I', x) for x in st) +
                                 b''.join(struct.pack('<I', x) for x in en)))
 
-    def drain(self, seconds):
+    def drain(self, seconds, blocks=None):
         got = {}
+        want = sum(b - a for a, b in blocks) if blocks else None
         t0 = time.time()
         while time.time() - t0 < seconds:
+            if want is not None and sum(b - a for (a, b) in got) >= want:
+                break
             try:
                 proto, op, pl = self.ed.recv_pkt(max(0.5, seconds - (time.time() - t0)))
             except Exception:
@@ -2496,7 +2537,8 @@ def run_ed2k(link, out=None, threads=4, timeout=10, verbose=False,
             kad.close()
         return False
 
-    if not os.path.exists(path) or os.path.getsize(path) != size:
+    fresh = not os.path.exists(path) or os.path.getsize(path) != size
+    if fresh:
         with open(path, 'wb') as f:
             f.truncate(size)
     f = open(path, 'r+b')
@@ -2589,8 +2631,8 @@ def run_ed2k(link, out=None, threads=4, timeout=10, verbose=False,
         plen = min(ED2K_TSIZE, size - pi * ED2K_TSIZE)
         cov.append(bytearray((plen + 1023) // 1024))
 
-    # 续传：已有数据的分片先用 hashset 校验，通过则跳过
-    for pi in range(nparts):
+    # 续传：已有数据的分片先用 hashset 校验，通过则跳过（新建的空文件无需校验）
+    for pi in range(0 if fresh else nparts):
         ph = part_hashes[pi]
         if not ph:
             continue
@@ -2679,7 +2721,7 @@ def run_ed2k(link, out=None, threads=4, timeout=10, verbose=False,
                         break
                     end = min(off + 552960, wend)
                     edp.send_request([(base + off, base + end)])
-                    got = edp.drain(3)
+                    got = edp.drain(3, [(base + off, base + end)])
                     if not got:
                         idle += 1
                         if idle >= 3:
