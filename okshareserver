@@ -24,7 +24,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-VERSION = '0.1.14'
+VERSION = '0.1.15'
 
 # ---------------- ED2K / eMule ----------------
 ED2K_TSIZE = 9728000
@@ -353,6 +353,7 @@ KAD_PUBLISH_SOURCE_REQ = 0x44
 KAD_PUBLISH_RES = 0x4B
 KAD_PING = 0x60
 KAD_PONG = 0x61
+KAD_SEARCH_TOLERANCE = 16777216   # eMule/aMule SEARCHTOLERANCE = 2^24
 ED2K_NODES_URL = 'https://upd.emule-security.org/nodes.dat'
 
 KAD_TAG_FILENAME = 0x01
@@ -386,43 +387,87 @@ def _kad_tag_str(tid, val):
 
 
 def _kad_read_tags(pl, p):
+    """解析 eMule/aMule 标签列表：type(1) + name(2字节长度+字节，长度为1时即 nameID) + value。
+    支持 UINT8/UINT16/UINT32/UINT64/STRING/BSOB/BLOB/HASH16/STR1-16 等线上类型。"""
     tags = []
-    while p < len(pl):
-        if p + 4 > len(pl):
-            break
+    n = len(pl)
+    while p < n:
         typ = pl[p]
         p += 1
+        if p + 2 > n:
+            break
         nl = struct.unpack('<H', pl[p:p + 2])[0]
         p += 2
-        if nl != 1 or p >= len(pl):
+        if p + nl > n:
             break
-        tid = pl[p]
-        p += 1
-        if typ == 0x02:
-            if p + 2 > len(pl):
+        nm = pl[p:p + nl]
+        p += nl
+        tid = nm[0] if nl == 1 else nm
+        if typ == 0x02:                       # STRING
+            if p + 2 > n:
                 break
             vl = struct.unpack('<H', pl[p:p + 2])[0]
             p += 2
+            if p + vl > n:
+                break
             val = pl[p:p + vl]
             p += vl
-        elif typ == 0x03:
-            if p + 4 > len(pl):
+        elif typ == 0x03:                     # UINT32
+            if p + 4 > n:
                 break
             val = struct.unpack('<I', pl[p:p + 4])[0]
             p += 4
-        elif typ == 0x08:
-            if p + 2 > len(pl):
+        elif typ == 0x04:                     # FLOAT32
+            if p + 4 > n:
+                break
+            val = pl[p:p + 4]
+            p += 4
+        elif typ == 0x05:                     # BOOL
+            val = pl[p]
+            p += 1
+        elif typ == 0x06:                     # BOOLARRAY
+            bl = pl[p]
+            p += 1
+            val = pl[p:p + (bl + 7) // 8]
+            p += (bl + 7) // 8
+        elif typ == 0x07:                     # BLOB: u32 长度
+            if p + 4 > n:
+                break
+            vl = struct.unpack('<I', pl[p:p + 4])[0]
+            p += 4
+            if p + vl > n:
+                break
+            val = pl[p:p + vl]
+            p += vl
+        elif typ == 0x08:                     # UINT16
+            if p + 2 > n:
                 break
             val = struct.unpack('<H', pl[p:p + 2])[0]
             p += 2
-        elif typ == 0x09:
+        elif typ == 0x09:                     # UINT8
             val = pl[p]
             p += 1
-        elif typ == 0x07:
-            if p + 2 > len(pl):
+        elif typ == 0x0A:                     # BSOB: u8 长度
+            vl = pl[p]
+            p += 1
+            if p + vl > n:
                 break
-            vl = struct.unpack('<H', pl[p:p + 2])[0]
-            p += 2
+            val = pl[p:p + vl]
+            p += vl
+        elif typ == 0x0B:                     # UINT64
+            if p + 8 > n:
+                break
+            val = struct.unpack('<Q', pl[p:p + 8])[0]
+            p += 8
+        elif typ == 0x01:                     # HASH16
+            if p + 16 > n:
+                break
+            val = pl[p:p + 16]
+            p += 16
+        elif 0x11 <= typ <= 0x20:             # STR1..STR16（无长度前缀）
+            vl = typ - 0x10
+            if p + vl > n:
+                break
             val = pl[p:p + vl]
             p += vl
         else:
@@ -476,8 +521,32 @@ def ed2k_load_kad_nodes(data=None, url=None, timeout=10):
     return out
 
 
+def _kad_ip_ok(ip):
+    """过滤广播/多播/保留/内网等不可路由的 KAD 联系人 IP。"""
+    try:
+        o = [int(x) for x in ip.split('.')]
+    except Exception:
+        return False
+    if len(o) != 4 or any(x < 0 or x > 255 for x in o):
+        return False
+    a, b = o[0], o[1]
+    if a in (0, 10, 127) or a >= 224:
+        return False
+    if a == 100 and 64 <= b <= 127:
+        return False
+    if a == 169 and b == 254:
+        return False
+    if a == 172 and 16 <= b <= 31:
+        return False
+    if a == 192 and b == 168:
+        return False
+    if a == 198 and b in (18, 19):
+        return False
+    return True
+
+
 class EdKadNode:
-    """最小 eMule Kad2 UDP 节点：bootstrap、源查找、源发布。"""
+    """eMule Kad2 UDP 节点：bootstrap、迭代查找、源查找、源发布。"""
 
     def __init__(self, tcp_port=4662, udp_port=0, verbose=False, nodes_data=None,
                  nodes_url=None):
@@ -485,6 +554,8 @@ class EdKadNode:
         self.tcp_port = tcp_port
         self.verbose = verbose
         self.contacts = {}
+        self.published_sources = {}
+        self.indexed = {}   # filehash16 -> {source_id16: {ip, tcp, udp, size, name, stype, ts}}
         self.lock = threading.Lock()
         self.pending = {}
         self.closed = False
@@ -506,7 +577,7 @@ class EdKadNode:
         if not nid or len(nid) != 16:
             return
         ip, udp = addr
-        if ip in ('0.0.0.0', '255.255.255.255') or not udp:
+        if ip in ('0.0.0.0', '255.255.255.255') or not udp or not _kad_ip_ok(ip):
             return
         with self.lock:
             self.contacts[nid] = [ip, udp, tcp_port or 0, version, time.time()]
@@ -542,34 +613,143 @@ class EdKadNode:
                 continue
             proto, op = data[0], data[1]
             if proto == 0xE5:
+                # eMule/aMule 压缩 Kad 包：0xE5 + opcode + zlib(payload)
                 try:
-                    data = zlib.decompress(data[2:])
+                    pl = zlib.decompress(data[2:])
                 except Exception:
                     continue
-                if len(data) < 2:
-                    continue
-                proto, op = data[0], data[1]
-            if proto != KAD_PROTO:
+            elif proto == KAD_PROTO:
+                pl = data[2:]
+            else:
                 continue
-            pl = data[2:]
             with self.lock:
-                item = self.pending.pop((addr, op), None)
-            if item:
+                item = self.pending.get((addr, op))
+            if item is not None:
                 item[1] = pl
                 item[0].set()
                 continue
             self._handle_inbound(op, pl, addr)
 
+    def _pack_contacts(self, contacts, limit=20):
+        out = b''
+        n = 0
+        for nid, v in contacts[:limit]:
+            try:
+                ipb = socket.inet_aton(v[0])
+            except OSError:
+                continue
+            ver = int(v[3]) & 0xff
+            out += nid + ipb + struct.pack('<HHB', int(v[1]) & 0xffff,
+                                           int(v[2]) & 0xffff, ver)
+            n += 1
+        return struct.pack('<H', n) + out
+
     def _handle_inbound(self, op, pl, addr):
         if op == KAD_BOOTSTRAP_RES:
             self._parse_bootstrap_res(pl, addr)
-        elif op in (KAD_BOOTSTRAP_REQ, KAD_HELLO_REQ):
-            self._send(KAD_BOOTSTRAP_RES if op == KAD_BOOTSTRAP_REQ
-                       else KAD_HELLO_RES,
+        elif op == KAD_RES:
+            self._parse_find_node_res(pl)
+        elif op == KAD_BOOTSTRAP_REQ:
+            contacts = self.closest(self.node_id, 20)
+            self._send(KAD_BOOTSTRAP_RES,
+                       self.node_id + struct.pack('<H', self.tcp_port) +
+                       b'\x08' + self._pack_contacts(contacts, 20), addr)
+        elif op == KAD_HELLO_REQ:
+            if len(pl) >= 20:
+                nid = pl[:16]
+                tcp = struct.unpack('<H', pl[16:18])[0]
+                ver = pl[18]
+                self.add_contact(addr, nid, tcp, max(ver, 2))
+            self._send(KAD_HELLO_RES,
                        self.node_id + struct.pack('<H', self.tcp_port) +
                        b'\x08' + struct.pack('<B', 0), addr)
+        elif op == KAD_REQ:
+            # KADEMLIA2_REQ: type(1) + target(16) + check(16)
+            if len(pl) >= 17:
+                target = pl[1:17]
+                self._send(KAD_RES, target + struct.pack('<B', 0) +
+                           self._pack_contacts(self.closest(target, 16), 16), addr)
+        elif op == KAD_SEARCH_SOURCE_REQ:
+            # target(16) + start(2) + filesize(8)
+            self._handle_search_source_req(pl, addr)
+        elif op == KAD_PUBLISH_SOURCE_REQ:
+            # file(16) + sourceID(16) + tagcount(1) + tags
+            self._handle_publish_source_req(pl, addr)
         elif op == KAD_PING:
-            self._send(KAD_PONG, b'', addr)
+            self._send(KAD_PONG, struct.pack('<H', addr[1] & 0xffff), addr)
+
+    def _source_tags(self, info):
+        tag = [_kad_tag_int8(KAD_TAG_SOURCETYPE, info.get('stype', 1) or 1)]
+        ip = info.get('ip') or ''
+        try:
+            ipv = struct.unpack('<I', socket.inet_aton(ip))[0]
+            tag.append(_kad_tag_int32(KAD_TAG_SOURCEIP, ipv))
+        except OSError:
+            pass
+        tag += [
+            _kad_tag_int16(KAD_TAG_SOURCEPORT, info.get('tcp', 0) or 0),
+            _kad_tag_int16(KAD_TAG_SOURCEUPORT, info.get('udp', 0) or 0),
+            _kad_tag_int32(KAD_TAG_FILESIZE, info.get('size', 0) or 0),
+            _kad_tag_str(KAD_TAG_FILENAME, info.get('name', '') or ''),
+        ]
+        return b''.join(tag)
+
+    def _handle_publish_source_req(self, pl, addr):
+        """接收邻近节点发来的源发布：自身 ID 距 filehash 在容差内才落库并回 PUBLISH_RES。"""
+        if len(pl) < 33:
+            return
+        file16 = pl[:16]
+        sid = pl[16:32]
+        if (self._xor_dist(self.node_id, file16) >> 96) > KAD_SEARCH_TOLERANCE:
+            return
+        ntag = pl[32]
+        tags, _p = _kad_read_tags(pl[33:], 0)
+        info = {'ip': addr[0], 'tcp': 0, 'udp': 0, 'size': 0, 'name': '',
+                'stype': 0, 'ts': time.time()}
+        for tid, val in tags[:ntag]:
+            if not isinstance(val, int) and tid not in (KAD_TAG_FILENAME,):
+                continue
+            if tid == KAD_TAG_SOURCETYPE and isinstance(val, int):
+                info['stype'] = val
+            elif tid == KAD_TAG_SOURCEPORT and isinstance(val, int):
+                info['tcp'] = val & 0xffff
+            elif tid == KAD_TAG_SOURCEUPORT and isinstance(val, int):
+                info['udp'] = val & 0xffff
+            elif tid == KAD_TAG_FILESIZE and isinstance(val, int):
+                info['size'] = val
+            elif tid == KAD_TAG_FILENAME and isinstance(val, bytes):
+                info['name'] = val.decode('utf-8', 'replace')
+        if not info['stype'] or (not info['tcp'] and not info['udp']):
+            return
+        with self.lock:
+            d = self.indexed.setdefault(file16, {})
+            d[sid] = info
+            load = min(255, len(d))
+        self._send(KAD_PUBLISH_RES, file16 + bytes([load]), addr)
+
+    def _handle_search_source_req(self, pl, addr):
+        """应答 KADEMLIA2_SEARCH_SOURCE_REQ：返回已落库的源，最多 50 条/包。"""
+        if len(pl) < 18:
+            return
+        target = pl[:16]
+        start = struct.unpack('<H', pl[16:18])[0] & 0x7fff
+        fsize = struct.unpack('<Q', pl[18:26])[0] if len(pl) >= 26 else 0
+        with self.lock:
+            srcs = dict(self.indexed.get(target, {}))
+        entries = b''
+        cnt = 0
+        for i, (sid, info) in enumerate(srcs.items()):
+            if i < start:
+                continue
+            if fsize and info.get('size') and info['size'] != fsize:
+                continue
+            entries += sid + bytes([5]) + self._source_tags(info)
+            cnt += 1
+            if cnt >= 50:
+                break
+        if cnt:
+            pkt = self.node_id + target + struct.pack('<H', cnt) + entries
+            self._send(KAD_SEARCH_RES, pkt, addr)
 
     def _parse_bootstrap_res(self, pl, addr):
         if len(pl) < 21:
@@ -590,6 +770,21 @@ class EdKadNode:
             p += 25
             self.add_contact((ip, udp), cnid, ctcp, cver)
 
+    def _parse_find_node_res(self, pl):
+        # KADEMLIA2_RES: target(16) + count(1) + count*(id16+ip4+udp2+tcp2+ver1)
+        if len(pl) < 17:
+            return
+        count = pl[16]
+        p = 17
+        for _ in range(count):
+            if p + 25 > len(pl):
+                break
+            cid = pl[p:p + 16]
+            ip = socket.inet_ntoa(pl[p + 16:p + 20])
+            udp, tcp, ver = struct.unpack('<HHB', pl[p + 20:p + 25])
+            p += 25
+            self.add_contact((ip, udp), cid, tcp, ver)
+
     def closest(self, target, limit=8):
         with self.lock:
             items = list(self.contacts.items())
@@ -598,71 +793,178 @@ class EdKadNode:
         return [(nid, v) for nid, v in items[:limit]]
 
     def bootstrap(self, timeout=8):
+        """向 nodes.dat 节点发 BOOTSTRAP 请求并并入联系人，再批量向池中节点要联系人扩大路由表。"""
         contacts = self.closest(self.node_id, 20)
-        for _, v in contacts:
-            self._request(KAD_BOOTSTRAP_REQ, KAD_BOOTSTRAP_RES, b'',
-                          (v[0], v[1]), min(2, timeout))
+        ok = 0
+        for _, v in contacts[:12]:
+            if self.closed:
+                break
+            res = self._request(KAD_BOOTSTRAP_REQ, KAD_BOOTSTRAP_RES, b'',
+                                (v[0], v[1]), min(2, timeout))
+            if res:
+                self._parse_bootstrap_res(res, (v[0], v[1]))
+                ok += 1
+            if ok >= 6:
+                break
+        # 每个 Kad2 BOOTSTRAP 应答带 20 个联系人；批量问池中节点快速扩大路由表
+        tried = set()
+        for _ in range(8):
+            if self.closed:
+                break
+            with self.lock:
+                items = [(nid, list(v)) for nid, v in self.contacts.items()
+                         if nid not in tried]
+            if not items:
+                break
+            batch = items[:32]
+            reqs = []
+            for nid, v in batch:
+                tried.add(nid)
+                reqs.append((KAD_BOOTSTRAP_REQ, b'', (v[0], v[1])))
+            res = self._batch(reqs, KAD_BOOTSTRAP_RES, 1.0)
+            nok = 0
+            for (nid, v), x in zip(batch, res):
+                if x:
+                    self._parse_bootstrap_res(x, (v[0], v[1]))
+                    nok += 1
+            ok += nok
+            if nok == 0:
+                break
         if self.verbose:
-            print('  KAD 引导完成，节点 %d 个' % len(self.contacts))
+            print('  KAD 引导完成: 响应 %d 个，节点 %d 个' % (ok, len(self.contacts)))
         return len(self.contacts)
+
+    def _batch(self, reqs, res_op, timeout):
+        """并发发出多个请求，等回应或超时，返回每个请求对应的响应 payload（或 None）。"""
+        keys = []
+        evs = []
+        with self.lock:
+            for _op, _pl, addr in reqs:
+                key = (addr, res_op)
+                ev = threading.Event()
+                self.pending[key] = [ev, None]
+                keys.append(key)
+                evs.append(ev)
+        for op, pl, addr in reqs:
+            self._send(op, pl, addr)
+        deadline = time.time() + timeout
+        for ev in evs:
+            remain = deadline - time.time()
+            if remain <= 0:
+                break
+            if not ev.is_set():
+                ev.wait(remain)
+        out = []
+        with self.lock:
+            for key in keys:
+                item = self.pending.pop(key, None)
+                out.append(item[1] if item else None)
+        return out
+
+    def _xor_dist(self, a, b):
+        return int.from_bytes(bytes(x ^ y for x, y in zip(a, b)), 'big')
+
+    def find_node(self, target, timeout=15, rounds=14, alpha=8):
+        """Kademlia 迭代 FIND_NODE，返回离 target 最近且实际应答过的联系人。"""
+        deadline = time.time() + timeout
+        queried = set()
+        answered = set()
+        for _ in range(rounds):
+            if time.time() > deadline:
+                break
+            with self.lock:
+                items = [(nid, list(self.contacts[nid])) for nid in self.contacts]
+            items = [kv for kv in items if kv[0] not in queried]
+            # 已应答过的联系人优先（可达性），其次按 XOR 距离
+            items.sort(key=lambda kv: (0 if kv[0] in answered else 1,
+                                       self._xor_dist(kv[0], target)))
+            cand = items[:alpha]
+            if not cand:
+                break
+            reqs = []
+            for nid, v in cand:
+                queried.add(nid)
+                # KADEMLIA2_REQ: type(1) + target(16) + check(16)
+                # check 必须填接收方（联系人）的 KadID，对端只在自己 ID == check 时才应答
+                reqs.append((KAD_REQ, bytes([0x0B]) + target + nid,
+                             (v[0], v[1])))
+            res_list = self._batch(reqs, KAD_RES,
+                                   min(1.2, max(0.4, deadline - time.time())))
+            for (nid, _v), res in zip(cand, res_list):
+                if res:
+                    answered.add(nid)
+                    self._parse_find_node_res(res)
+        out = []
+        with self.lock:
+            for nid in answered:
+                v = self.contacts.get(nid)
+                if v:
+                    out.append((nid, list(v)))
+        out.sort(key=lambda kv: self._xor_dist(kv[0], target))
+        return out[:16]
 
     @staticmethod
     def _parse_sources(pl, from_addr):
+        # KADEMLIA2_SEARCH_RES: responderID(16) + target(16) + count(2) + entries
+        # 每个 entry: sourceID(16) + tagCount(1) + tags
         out = []
-        if len(pl) < 18:
+        if len(pl) < 36:
             return out
-        count = struct.unpack('<H', pl[16:18])[0]
-        p = 18
+        count = struct.unpack('<H', pl[32:34])[0]
+        p = 34
         for _ in range(count):
-            if p + 16 > len(pl):
+            try:
+                if p + 17 > len(pl):
+                    break
+                p += 16
+                ntags = pl[p]
+                p += 1
+                ip = from_addr[0]
+                tcp = 0
+                tags, used = _kad_read_tags(pl, p)
+                p += used
+                for tid, val in tags[:ntags]:
+                    if tid == KAD_TAG_SOURCEIP:
+                        if isinstance(val, bytes) and len(val) >= 4:
+                            ip = socket.inet_ntoa(val[:4])
+                        elif isinstance(val, int):
+                            ip = socket.inet_ntoa(struct.pack('<I', val & 0xffffffff))
+                    elif tid == KAD_TAG_SOURCEPORT and isinstance(val, int):
+                        tcp = int(val)
+                    elif tid == KAD_TAG_SOURCEUPORT and not tcp and isinstance(val, int):
+                        tcp = int(val)
+                if tcp and ip not in ('0.0.0.0', '255.255.255.255'):
+                    out.append((ip, tcp))
+            except Exception:
                 break
-            sid = pl[p:p + 16]
-            p += 16
-            tags, p = _kad_read_tags(pl, p)
-            ip = from_addr[0]
-            tcp = 0
-            for tid, val in tags:
-                if tid == KAD_TAG_SOURCEIP and isinstance(val, bytes) and len(val) >= 4:
-                    try:
-                        ip = socket.inet_ntoa(val[:4])
-                    except OSError:
-                        pass
-                elif tid == KAD_TAG_SOURCEPORT:
-                    tcp = int(val)
-                elif tid == KAD_TAG_SOURCEUPORT and not tcp:
-                    tcp = int(val)
-            if tcp and ip not in ('0.0.0.0', '255.255.255.255'):
-                out.append((ip, tcp))
         return out
 
     def search_sources(self, fhash, fsize, timeout=15):
         target = bytes.fromhex(fhash)
         found = set()
         deadline = time.time() + timeout
-        visited = set()
-        for _ in range(3):
-            batch = [(nid, v) for nid, v in self.closest(target, 8)
-                     if (v[0], v[1]) not in visited][:6]
-            if not batch:
-                break
-            for nid, v in batch:
-                visited.add((v[0], v[1]))
-                if time.time() > deadline:
-                    break
-                pl = target + struct.pack('<H', 0) + struct.pack('<Q', fsize)
-                res = self._request(KAD_SEARCH_SOURCE_REQ, KAD_SEARCH_RES, pl,
-                                    (v[0], v[1]),
-                                    min(4, max(1, deadline - time.time())))
-                if res:
-                    for src in self._parse_sources(res, (v[0], v[1])):
-                        found.add(src)
-            if self.verbose and found:
-                print('  KAD 已找到源 %d 个' % len(found))
+        # 先迭代 FIND_NODE 找到负责该 hash 的最近节点，再向它们要源
+        nodes = self.find_node(target, timeout=min(16, timeout))
+        reqs = []
+        for nid, v in nodes[:10]:
+            pl = target + struct.pack('<H', 0) + struct.pack('<Q', fsize)
+            reqs.append((KAD_SEARCH_SOURCE_REQ, pl, (v[0], v[1])))
+        results = self._batch(reqs, KAD_SEARCH_RES,
+                              max(1.0, min(4.0, deadline - time.time())))
+        for (_op, _pl, addr), res in zip(reqs, results):
+            if res:
+                for src in self._parse_sources(res, addr):
+                    found.add(src)
+        if self.verbose and found:
+            print('  KAD 已找到源 %d 个' % len(found))
         return sorted(found)
 
-    def publish_source(self, fhash, name, size, source_id=None, limit=10):
+    def publish_source(self, fhash, name, size, source_id=None, limit=12):
         target = bytes.fromhex(fhash)
         source_id = source_id or self.node_id
+        self.published_sources[target] = (name, size)
+        if len(self.contacts) < 40:
+            self.bootstrap()
         tags = b''.join((
             _kad_tag_int8(KAD_TAG_SOURCETYPE, 1),
             _kad_tag_int16(KAD_TAG_SOURCEPORT, self.tcp_port),
@@ -670,15 +972,29 @@ class EdKadNode:
             _kad_tag_int32(KAD_TAG_FILESIZE, size),
             _kad_tag_str(KAD_TAG_FILENAME, name),
         ))
-        payload = target + source_id + tags
+        payload = target + source_id + struct.pack('<B', 5) + tags
+        # eMule 只在自身 ID 与文件 hash 的 XOR 距离 <= SEARCHTOLERANCE 的节点落库，
+        # 必须迭代 FIND_NODE 收敛到目标 hash 附近的节点再发布
+        nodes = self.find_node(target, timeout=20)
+        near = {}
+        for nid, v in nodes:
+            near[nid] = v
+        # 池中其它容差内联系人（FIND_NODE 里未必及时应答）也一并尝试
+        with self.lock:
+            for nid, v in self.contacts.items():
+                if nid not in near and (
+                        self._xor_dist(nid, target) >> 96) <= KAD_SEARCH_TOLERANCE:
+                    near[nid] = list(v)
+        targets = list(near.values())[:limit]
+        reqs = [(KAD_PUBLISH_SOURCE_REQ, payload, (v[0], v[1]))
+                for v in targets]
         ok = 0
-        for _, v in self.closest(target, limit):
-            res = self._request(KAD_PUBLISH_SOURCE_REQ, KAD_PUBLISH_RES,
-                                payload, (v[0], v[1]), 2)
-            if res is not None:
-                ok += 1
+        if reqs:
+            for res in self._batch(reqs, KAD_PUBLISH_RES, 4):
+                if res is not None and len(res) >= 16 and res[:16] == target:
+                    ok += 1
         if self.verbose:
-            print('  KAD 发布源成功 %d/%d' % (ok, limit))
+            print('  KAD 发布源成功 %d/%d（容差内节点 %d）' % (ok, len(targets), len(near)))
         return ok
 
     def close(self):
@@ -4193,6 +4509,8 @@ class ShareServer:
             self.kad = EdKadNode(self.ed_server.tcp_port, self.kad_port,
                                   self.verbose)
             self.kad.bootstrap()
+            print('KAD 已启动，引导节点 %d 个，UDP %d' % (
+                len(self.kad.contacts), self.kad.udp_port))
         except Exception as e:
             print('KAD 启动失败: %s' % e)
             self.kad = None
