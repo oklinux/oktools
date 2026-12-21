@@ -10,6 +10,7 @@ import hashlib
 import os
 import random
 import re
+import select
 import shutil
 import signal
 import socket
@@ -22,7 +23,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-VERSION = '0.1.12'
+VERSION = '0.1.13'
 
 # ---------------- ED2K / eMule ----------------
 ED2K_TSIZE = 9728000
@@ -1145,7 +1146,7 @@ def ed2k_scan_share(root, verbose=False, max_size=256 * 1024 * 1024 * 1024):
     out = []
     if not root or not os.path.isdir(root):
         return out
-    skip_suffix = ('.torrent', '.part', '.part.met', '.tmp', '.temp', '.download')
+    skip_suffix = ('.torrent', '.part', '.part.met', '.tmp', '.temp', '.download', '.bak')
     for dirpath, _, files in os.walk(root):
         for fn in files:
             if fn.lower().endswith(skip_suffix):
@@ -1216,12 +1217,13 @@ class EdShareServer:
         return _ed_pkt(0x4c, os.urandom(16) +
                        struct.pack('<I', 0x11223344) +
                        struct.pack('<H', self.tcp_port) +
-                       struct.pack('<I', 1) + tags +
+                       struct.pack('<I', 3) + tags +
                        struct.pack('<I', 0) + struct.pack('<H', 0))
 
     def _serve(self, conn, addr):
         conn.settimeout(30)
         ed = _EdSocket(conn)
+        print('eD2K 客户端接入: %s:%d' % (addr[0], addr[1]))
         try:
             while not self.closed:
                 proto, op, pl = ed.recv_pkt(30)
@@ -1237,18 +1239,14 @@ class EdShareServer:
                         if op == 0x58:
                             nb = info['name'].encode('utf-8', 'replace')
                             conn.sendall(_ed_pkt(0x59, h +
-                                                 struct.pack('<I', len(nb)) + nb))
+                                                 struct.pack('<H', len(nb)) + nb))
                         elif op == 0x4f:
-                            nparts = len(info['parts'])
-                            bitlen = (nparts + 7) // 8
-                            bits = b'\xff' * bitlen
-                            if nparts % 8:
-                                bits = bits[:-1] + bytes(
-                                    [bits[-1] & ((1 << (nparts % 8)) - 1)])
-                            conn.sendall(_ed_pkt(0x50, h +
-                                                 struct.pack('<H', nparts) + bits))
+                            # 完整文件：partcount = 0 表示整个文件都可用
+                            conn.sendall(_ed_pkt(0x50, h + struct.pack('<H', 0)))
                         elif op == 0x51:
+                            # OP_HASHSETANSWER: <文件 hash 16><count 2><分片 hash...>
                             conn.sendall(_ed_pkt(0x52,
+                                                 h +
                                                  struct.pack('<H', len(info['parts'])) +
                                                  b''.join(info['parts'])))
                         elif op == 0x54:
@@ -1271,8 +1269,10 @@ class EdShareServer:
                             conn.sendall(_ed_pkt(0x46, h +
                                                  struct.pack('<I', a) +
                                                  struct.pack('<I', b) + data))
-                elif proto == 0xc5 and op == 0x01:
-                    conn.sendall(b'\xc5' + struct.pack('<I', 1) + b'\x02')
+                    elif self.verbose:
+                        print('  eD2K 未知操作 proto=%02x op=%02x len=%d' %
+                              (proto, op, len(pl)))
+                # OP_EMULEINFO (0xc5 0x01) 等扩展包不应答，旧式 eD2K 客户端也不会有它们
         except Exception:
             pass
         finally:
@@ -1287,6 +1287,289 @@ class EdShareServer:
             self.sock.close()
         except OSError:
             pass
+
+
+ED2K_SRV_FLG_NEWTAGS = 0x08
+ED2K_SRV_FLG_UNICODE = 0x10
+ED2K_SRV_FLG_LARGEFILES = 0x100
+
+
+def _ed_new_tags(tags):
+    """eMule 新式 tag：类型字节最高位置 1，紧跟 1 字节 tag 编号。"""
+    out = b''
+    for tid, typ, val in tags:
+        if typ == 's':
+            v = val.encode('utf-8') if isinstance(val, str) else val
+            out += bytes([0x82, tid]) + struct.pack('<H', len(v)) + v
+        else:
+            out += bytes([0x83, tid]) + struct.pack('<I', val & 0xffffffff)
+    return out
+
+
+def _ed_old_tags(tags):
+    out = b''
+    for tid, typ, val in tags:
+        if typ == 's':
+            out += _ed_tag_str(tid, val.encode('utf-8') if isinstance(val, str) else val)
+        else:
+            out += _ed_tag_int(tid, val & 0xffffffff)
+    return out
+
+
+def ed2k_filetype_term(name):
+    ext = os.path.splitext(name)[1].lower()
+    if ext in ('.iso', '.img', '.bin', '.cue', '.ccd', '.nrg', '.mdf', '.mds', '.dmg', '.bwt', '.vcd'):
+        return 'Pro'
+    if ext in ('.mp3', '.wav', '.flac', '.ape', '.ogg', '.aac', '.wma', '.m4a'):
+        return 'Audio'
+    if ext in ('.avi', '.mkv', '.mp4', '.mov', '.wmv', '.rmvb', '.rm', '.mpg', '.mpeg', '.ts', '.flv'):
+        return 'Video'
+    if ext in ('.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tif', '.tiff'):
+        return 'Image'
+    if ext in ('.txt', '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.chm', '.epub'):
+        return 'Doc'
+    if ext in ('.zip', '.rar', '.7z', '.tar', '.gz', '.bz2', '.xz', '.tgz'):
+        return 'Archive'
+    if ext in ('.exe', '.msi', '.deb', '.rpm', '.apk'):
+        return 'Pro'
+    return ''
+
+
+class Ed2kServerPublisher:
+    """登录公网 eD2K 服务器并注册共享文件，让其它客户端通过服务器查到本机源。
+
+    eD2K 服务器只给 HighID 客户端登记文件源，所以拿到 LowID 的连接直接放弃，
+    换下一台服务器再试。已连上的服务器靠周期重发 OP_OFFERFILES（含 count=0
+    的保活包）维持在线。
+    """
+
+    def __init__(self, tcp_port, catalog, verbose=False, max_servers=3,
+                 keepalive=60, reoffer=1800):
+        self.tcp_port = tcp_port
+        self.catalog = catalog
+        self.verbose = verbose
+        self.max_servers = max_servers
+        self.keepalive = keepalive
+        self.reoffer = reoffer
+        self.closed = False
+        self.user_hash = os.urandom(16)
+        self.servers = []
+        self.next_server = 0
+        self.bad_until = {}
+        self.conns = {}
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def close(self):
+        self.closed = True
+        for key in list(self.conns):
+            self._drop(key)
+
+    def _log(self, msg):
+        if self.verbose:
+            print('  eD2K 服务器: %s' % msg)
+
+    def _refresh_servers(self):
+        try:
+            srvs = ed2k_load_servers(self.verbose)
+        except Exception:
+            srvs = []
+        if srvs:
+            # 随机轮转，避免总是先试前面几台
+            random.shuffle(srvs)
+            self.servers = srvs
+
+    def _drop(self, key, cooldown=0):
+        c = self.conns.pop(key, None)
+        if c is not None:
+            try:
+                c['sock'].close()
+            except OSError:
+                pass
+        if cooldown:
+            self.bad_until[key] = time.time() + cooldown
+
+    def _raw_send(self, c, data):
+        try:
+            c['sock'].setblocking(True)
+            c['sock'].settimeout(4)
+            c['sock'].sendall(data)
+            c['sock'].setblocking(False)
+            c['last_send'] = time.time()
+            return True
+        except OSError:
+            return False
+
+    def _send_login(self, key):
+        c = self.conns[key]
+        tags = (_ed_tag_str(0x01, b'okshareserver') +
+                _ed_tag_int(0x11, 0x3c) +
+                _ed_tag_int(0x20, ED2K_SRV_FLG_NEWTAGS | ED2K_SRV_FLG_UNICODE |
+                            ED2K_SRV_FLG_LARGEFILES) +
+                _ed_tag_int(0xfb, 0x3c << 10))
+        pl = (self.user_hash + struct.pack('<I', 0) +
+              struct.pack('<H', self.tcp_port) +
+              struct.pack('<I', 4) + tags)
+        if not self._raw_send(c, _ed_pkt(0x01, pl)):
+            self._drop(key, 60)
+
+    def _build_offer(self, c):
+        items = list(self.catalog.items())
+        big_ok = bool(c['flags'] & ED2K_SRV_FLG_LARGEFILES)
+        use_new = bool(c['flags'] & ED2K_SRV_FLG_NEWTAGS)
+        body = []
+        for h, info in items:
+            size = info['size']
+            if size > 0xffffffff and not big_ok:
+                continue
+            tags = [(0x01, 's', info['name']), (0x02, 'i', size & 0xffffffff)]
+            if size > 0xffffffff:
+                tags.append((0x3a, 'i', size >> 32))
+            ft = ed2k_filetype_term(info['name'])
+            if ft:
+                tags.append((0x04, 's', ft))
+            enc = _ed_new_tags(tags) if use_new else _ed_old_tags(tags)
+            body.append(h + struct.pack('<I', c['id']) +
+                        struct.pack('<H', self.tcp_port) +
+                        struct.pack('<I', len(tags)) + enc)
+        return struct.pack('<I', len(body)) + b''.join(body)
+
+    def _send_offer(self, key):
+        c = self.conns.get(key)
+        if c is None or c['state'] != 'ready':
+            return
+        pl = self._build_offer(c)
+        if self._raw_send(c, _ed_pkt(0x15, pl)):
+            c['last_offer'] = time.time()
+            c['last_count'] = len(self.catalog)
+        else:
+            self._drop(key)
+
+    def _send_keepalive(self, key):
+        c = self.conns.get(key)
+        if c is None:
+            return
+        if not self._raw_send(c, _ed_pkt(0x15, struct.pack('<I', 0))):
+            self._drop(key)
+
+    def _connect(self):
+        now = time.time()
+        if not self.servers:
+            self._refresh_servers()
+            if not self.servers:
+                return
+        for _ in range(len(self.servers)):
+            ip, port = self.servers[self.next_server % len(self.servers)]
+            self.next_server += 1
+            key = (ip, port)
+            if key in self.conns or now < self.bad_until.get(key, 0):
+                continue
+            try:
+                s = socket.create_connection((ip, port), 4)
+            except OSError:
+                self.bad_until[key] = now + 120
+                continue
+            s.setblocking(False)
+            self.conns[key] = {
+                'sock': s, 'buf': b'', 'state': 'login', 'id': 0,
+                'flags': 0, 'last_send': time.time(), 'last_offer': 0,
+                'last_count': -1, 'key': key,
+            }
+            self._send_login(key)
+            self._log('连接 %s:%d' % key)
+            return
+
+    def _on_readable(self, sock):
+        key = None
+        for k, c in self.conns.items():
+            if c['sock'] is sock:
+                key = k
+                break
+        if key is None:
+            return
+        c = self.conns[key]
+        try:
+            data = sock.recv(65536)
+        except BlockingIOError:
+            return
+        except OSError:
+            data = b''
+        if not data:
+            self._log('断开 %s:%d' % key)
+            self._drop(key, 60)
+            return
+        c['buf'] += data
+        buf = c['buf']
+        while len(buf) >= 5:
+            ln = struct.unpack('<I', buf[1:5])[0]
+            if ln < 1 or ln > 0x200000:
+                self._drop(key)
+                return
+            if len(buf) < 5 + ln:
+                break
+            proto = buf[0]
+            op = buf[5]
+            pl = buf[6:5 + ln]
+            buf = buf[5 + ln:]
+            if proto == 0xe3 and op == 0x40 and len(pl) >= 4:
+                cid = struct.unpack('<I', pl[:4])[0]
+                flags = struct.unpack('<I', pl[4:8])[0] if len(pl) >= 8 else 0
+                if cid > 0xffffff and cid != 0xffffffff:
+                    c['id'] = cid
+                    c['flags'] = flags
+                    c['state'] = 'ready'
+                    print('eD2K 服务器已注册: %s:%d HighID %s' %
+                          (key[0], key[1], socket.inet_ntoa(struct.pack('<I', cid))))
+                    self._send_offer(key)
+                else:
+                    self._log('%s:%d 只分到 LowID %d，无法登记源，换下一台' %
+                              (key[0], key[1], cid))
+                    self._drop(key, 600)
+            elif proto == 0xe3 and op == 0x01 and len(pl) >= 1:
+                # 某些服务器会反向发 OP_HELLO
+                self._raw_send(c, _ed_pkt(0x4c, os.urandom(16) +
+                                          struct.pack('<I', 0x11223344) +
+                                          struct.pack('<H', self.tcp_port) +
+                                          struct.pack('<I', 0) +
+                                          struct.pack('<I', 0) +
+                                          struct.pack('<H', 0)))
+        c['buf'] = buf
+        if key not in self.conns:
+            return
+
+    def _loop(self):
+        last_srv_refresh = 0
+        while not self.closed:
+            now = time.time()
+            if len(self.conns) < self.max_servers:
+                if not self.servers or now - last_srv_refresh > 1800:
+                    self._refresh_servers()
+                    last_srv_refresh = now
+                self._connect()
+            socks = [c['sock'] for c in self.conns.values()]
+            try:
+                readable, _, _ = select.select(socks, [], [], 1.0)
+            except (OSError, ValueError):
+                readable = []
+            for s in readable:
+                try:
+                    self._on_readable(s)
+                except Exception:
+                    pass
+            now = time.time()
+            for key, c in list(self.conns.items()):
+                if c['state'] != 'ready':
+                    if now - c['last_send'] > 20:
+                        self._drop(key, 120)
+                    continue
+                if len(self.catalog) != c['last_count']:
+                    self._send_offer(key)
+                elif now - c['last_offer'] >= self.reoffer:
+                    self._send_offer(key)
+                elif now - c['last_send'] >= self.keepalive:
+                    self._send_keepalive(key)
 
 
 def run_ed2k_share(root, tcp_port=4662, kad_port=4672, serve_secs=0,
@@ -3765,6 +4048,7 @@ class ShareServer:
         self._ed2k_reported = False
         self.ed_server = None
         self.kad = None
+        self.ed_pub = None
         self._ed_hash_thread = None
         self._stop = False
         self._lock = threading.Lock()
@@ -3843,7 +4127,20 @@ class ShareServer:
         catalog = {}
         self.ed_server = EdShareServer(catalog, self.ed2k_port, None, self.verbose)
         self.ensure_kad()
+        self.ensure_ed2k_publisher()
         self._start_ed_hash_worker()
+
+    def ensure_ed2k_publisher(self):
+        if not self.use_kad or self.ed_pub or not self.ed_server:
+            return
+        try:
+            self.ed_pub = Ed2kServerPublisher(self.ed_server.tcp_port,
+                                              self.ed_server.catalog,
+                                              self.verbose)
+            self.ed_pub.start()
+        except Exception as e:
+            print('eD2K 服务器发布启动失败: %s' % e)
+            self.ed_pub = None
 
     def _start_ed_hash_worker(self):
         if self.ed_server is None or self._ed_hash_thread is not None:
@@ -3941,6 +4238,8 @@ class ShareServer:
             seeders = list(self.seeders)
         for s in seeders:
             s.close()
+        if self.ed_pub:
+            self.ed_pub.close()
         if self.ed_server:
             self.ed_server.close()
         if self.kad:
