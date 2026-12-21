@@ -35,7 +35,7 @@ packaging/
 - 安装布局：可执行文件 `/usr/bin/<工具>`（`okwebip.py` 安装为 `okwebip`，去掉 `.py`）、man 手册 `/usr/share/man/man1/<工具>.1.gz`、文档 `/usr/share/doc/<工具>/`（README + copyright）。
 - 服务型工具：`okwsh`、`okautorun`、`okwebip`、`okshareserver` 安装后自动启用并启动；`okwebip` 的监听端口和后台前缀由 `/etc/okwebip.conf`（`IPR_PORT`、`IPR_ADMIN_PATH`，默认 3099 / address）配置；`okshareserver` 的共享目录和端口由 `/etc/okshareserver.conf` 配置；`okddns-noip6`、`okddns-oray`、`mousekey` 只安装 unit / init 脚本，不自动启用：前两者需先配置 `/etc/noip.cnf` 或 `/etc/okddns-oray-<域名>.cnf`，`mousekey` 需先执行 `mousekey passwd` 修改默认密码再启用 `mouseremote`。systemd 单元在 `/usr/lib/systemd/system/`，SysV 脚本在 `/etc/init.d/`（RPM 下 `/etc/rc.d/init.d/`）。
 - 配置文件（`/etc/okautorun`、`/etc/noip.cnf`、`/etc/okwsh/config.json`、`/etc/okwebip.conf`、`/etc/okshareserver.conf`）登记为 conffile（RPM 用 `%config(noreplace)`），升级不覆盖用户修改。
-- 版本号：`okgnb` 1.5.0.c、`okrp` 0.8.2、`okwsh` 0.5.6、`okshareserver` 0.1.19、`okwebview` 0.4.2、`okpkg` 0.1.1，其余无版本字段的工具统一从 0.1.0 起。
+- 版本号：`okgnb` 1.5.0.c、`okrp` 0.8.2、`okwsh` 0.5.6、`okshareserver` 0.1.21、`okwebview` 0.4.4、`okpkg` 0.1.1，其余无版本字段的工具统一从 0.1.0 起。
 - 已构建好的全架构 deb 直接放在仓库根 `deb/` 目录；`okpkg convert` 生成的 Slackware txz 放在 `slack/` 目录。
 
 ## 工具一览
@@ -424,13 +424,33 @@ IPv6：DHT 双栈（IPv4 `nodes` + IPv6 `nodes6`，`values` 按连接族解析�
 ./okwebview --ed2k-share-dir /tmp/share --ed2k-seed 3600   # 只扫描共享目录并发布源
 ```
 
+#### OKUDP/1 自有 UDP 传输协议
+
+okwebview 与 okshareserver 之间的私有 UDP 文件传输协议：不依赖 eMule 兼容性，直接经 UDP 传输大文件，支持 IPv4/IPv6 直连和打洞寻址。链路走 UDP，滑动窗口（2048 块）+ 位图 ACK（2048 位）+ 超时重传；按 1024 字节块编号，完成后再做 eD2K 分片 MD4 与整文件 hash 校验，支持按分片校验续传。
+
+链接格式：
+- 直连：`okudp://<32位文件hash>@<主机>[:端口][/文件名]`，端口默认 4665；主机可写 IPv6 字面量 `[2001:db8::1]`。
+- 打洞：把主机写成 `punch`（或 `rdv` / `rendezvous` / `tracker`），即 `okudp://<hash>@punch/<文件名>`；可用 `?rv=host:port` 或 `--okudp-rv` 指定自建 OKR 信令，不指定则默认用 STUN + 公共 BEP15 UDP tracker 打洞。
+
+```bash
+./okwebview -d "okudp://867935DEE66DD468E2F0D8404279DBC8@192.0.2.3:4665/sai-installer.iso" -o . -v
+./okwebview -d "okudp://<hash>@[2001:db8::1]:4665"                 # IPv6 直连
+./okwebview -d "okudp://<hash>@punch/name.iso"                     # STUN + UDP tracker 打洞
+./okwebview -d "okudp://<hash>@punch/name.iso?rv=192.0.2.4:4666"   # 自建 OKR 信令打洞
+./okwebview -d "okudp://<hash>@192.0.2.3:4665" --okudp-trackers off --no-okudp-punch
+```
+
+报文（小端）：13 字节头 `magic 'OKU1' + type u8 + session u32 + seq u32`。类型：`1 HELLO`（带 16 字节文件 hash）；`2 HELLO_ACK`（`<QIHI` 大小、块大小、文件名长度、eD2K 分片数 + 文件名）；`3 HASH_REQ`/`4 HASH_DATA`（每包 64 个分片 hash）；`5 REQ`（分片区间请求，每包 `<IHH> total,cidx,nrun` 最多 64 个 `(起始块, 块数)` 区间，服务端收齐后再调度）；`6 DATA`（seq=块号）；`7 ACK`（seq=首个缺失块，256 字节位图覆盖其后 2048 块，客户端每 0.5 秒定期回一次）；`8 DONE`；`9 ERROR`；`10 PUNCH`（打洞探针）。每轮最多重传 64 块，窗口 2048 块。服务端 okshareserver 在 `OKUDP_PORT`（默认 4665，`-1` 禁用）上监听，共享目录里的文件按 eD2K hash 寻址。
+
+打洞寻址：客户端与服务端共用同一 UDP 套接字做 STUN 映射发现（默认 `stun.cloudflare.com:3478`、`stun.l.google.com:19302`），再对每个文件用 `sha1('okudp/1:' + 16字节eD2K hash)` 作为 infohash 向 BEP15 UDP tracker（默认 `tracker.opentrackr.org:1337`、`tracker.torrent.eu.org:451`）announce；双方拿到对端公网映射地址后互发 `PUNCH` 探针并握手。也可用 `okshareserver rendezvous --port 4666 --ttl 120` 启动 OKR 信令服务（register/lookup/peer/punch 四类报文），客户端用 `?rv=` 指向它即可。服务端双栈监听 `::`（可回退 IPv4），`okshareserver serve` 默认启用打洞，`--no-okudp-punch` / `OKUDP_NO_PUNCH=1` 关闭，`--okudp-trackers off` 或 `--okudp-trackers host:port,...` 可禁用/替换 tracker。
+
 支持：自写 MD4（RFC1320）与 eD2K 哈希（分片 9728000 字节、片哈希串接再 MD4；单分片文件直接用文件 MD4）；server.met 解析（默认 upd.emule-security.org）；服务器 LOGIN 与 GET_SOURCES；客户端 HELLO、EMULEINFO、REQUESTFILENAME、SETREQFILEID/FILESTATUS、HASHSETREQUEST、STARTUPLOADREQ、REQUESTPARTS/SENDINGPART；按 FILESTATUS 位图只向该 peer 实际持有的分片要数据；多 peer 并行握手筛选（试拉一个块确认真的有数据），再按分片窗口并发拉取；多分片用 hashset 逐片 MD4 校验；已存在且校验通过的分片直接跳过（续传）。
 
 KAD/UDP：按 Kad2 协议完整实现一个 UDP 节点——从 nodes.dat 引导后批量向池中节点要联系人（每应答 20 个）快速扩表，迭代 FIND_NODE（KADEMLIA2_REQ，check 填对端 KadID，只认实际应答过的节点）向目标 hash 收敛；PUBLISH_SOURCE 只发给 KadID 与文件 hash 的 XOR 前 32 位在容差（2^24）内的节点并认 PUBLISH_RES；SEARCH_SOURCE 解析 0x3B 应答里的源；解析 zlib 压缩（0xE5）应答，标签解析支持 UINT8/16/32/64、STRING、BSOB/BLOB、STR1-16；入站侧会应答 BOOTSTRAP/HELLO/FIND_NODE/SEARCH_SOURCE/PING，收到 PUBLISH_SOURCE 时按同样容差落库并回 PUBLISH_RES，查源时按库回源（带 SOURCEIP/PORT/UPORT/SIZE/FILENAME 标签）；共享服务还会把本节点 KadID 对准首个共享文件的 hash（使本机落在该 hash 的容差球内），向池中节点发 HELLO 宣告自己，这样即使 hash 附近没有可应答的远端节点，本机也能作为该文件的最近节点直接应答查源。共享侧提供最小 TCP 回传服务：应答 HELLO、文件名、文件位图、hashset、槽位确认和块请求，读取本地文件并回传 SENDINGPART。
 
 实测：真实 eMule peer 下 `eMule0.50a-Installer.exe`（3389035 字节），MD4 `3D366ED505B977FC61C9A6EE01E96329` 与链接一致；20MB/3 分片文件 hashset 全片校验通过；在 x86_64 Ubuntu 20.04 与 Loongnix mips64 / Python 3.7 两台机器上各自下完，sha256 完全相同（`28411261cb3f...c832`）；本地回传服务已用环回连接验证 HELLO、文件位图和 18432 字节块应答。
 
-已知限制：KAD 未实现混淆/加密握手（UDP receiver key）、未做关键词搜索；本节点 KadID 只对准首个共享文件，其余文件的 KAD 发布仍取决于 hash 附近容差内是否有在线的 aMule/eMule 节点接收并落库，没有时只能依赖 eD2K 服务器查源；共享没有积分、好友槽、排队优先级、上传限速和 AICH；eD2K 协议本身是 IPv4，IPv6 只在 BitTorrent/DHT 那条线支持；冷门文件可能全无源。
+已知限制：KAD 未实现混淆/加密握手（UDP receiver key）、未做关键词搜索；本节点 KadID 只对准首个共享文件，其余文件的 KAD 发布仍取决于 hash 附近容差内是否有在线的 aMule/eMule 节点接收并落库，没有时只能依赖 eD2K 服务器查源；共享没有积分、好友槽、排队优先级、上传限速和 AICH；eD2K 协议本身是 IPv4，IPv6 只在 BitTorrent/DHT 和 OKUDP 直连/打洞寻址支持；冷门文件可能全无源。OKUDP 已支持 IPv6 直连、OKR 信令与 STUN/UDP tracker 打洞，但对称 NAT 或阻断入站的防火墙下打洞仍可能失败，不含中继转发。
 
 #### okshareserver 共享做种服务
 
@@ -441,10 +461,11 @@ okshareserver gen-torrent /Home/upload/a.iso
 okshareserver gen-torrent /Home/upload/dir --announce udp://tracker.example:6969
 okshareserver gen-ed2k /Home/upload/a.iso
 okshareserver list                          # 列出磁力链接和电驴链接
+okshareserver rendezvous --port 4666 --ttl 120  # 启动 OKR 打洞信令服务
 okshareserver status                        # 检查种子完整性、缺失文件和共享数量
 ```
 
-服务把 okwebview 中的 BT/DHT/UDP tracker/LSD 与 eD2K/KAD/TCP 回传代码拆出，只保留共享做种链路：启动后校验已有种子文件，标记全部分片可上传；运行中按间隔重新扫描目录，新增的 BT 种子和 eD2K 文件无需重启即可加入共享；每 30 分钟重通告 tracker、DHT 和 KAD 源。BT 对等连接同时监听 TCP 和最小 μTP/UDP（BEP 29）：支持服务端接收和出站 μTP 连接、按 BEP 29 的 connection_id 方向收发、端口窗口 UDP 探针、有序重组、基础 ACK 与超时重传；出站做种只走 μTP/UDP，不再回退 TCP，可用 `--no-utp` 关闭 μTP。eD2K 哈希在后台线程计算（分片哈希按文件大小与 mtime 缓存在 `~/.okshareserver-ed2k-cache.json`，重启后直接复用），不阻塞 BT 监听和 KAD UDP 绑定；上传时按 180 KiB 块拆成多个 OP_SENDINGPART 包发送，兼容 aMule 等对单包 2MB 上限的客户端；连上公网 eD2K 服务器并拿到 HighID 时用 OP_OFFERFILES 登记共享文件并周期保活、重发（LowID 服务器自动跳过换下一台），其它客户端用标准电驴链接即可从服务器查到本机源。配置文件为 `/etc/okshareserver.conf`，默认共享目录 `/Home/upload`；同时提供 systemd 单元和 `/etc/init.d/okshareserver` SysV 脚本。
+服务把 okwebview 中的 BT/DHT/UDP tracker/LSD 与 eD2K/KAD/TCP 回传代码拆出，只保留共享做种链路：启动后校验已有种子文件，标记全部分片可上传；运行中按间隔重新扫描目录，新增的 BT 种子和 eD2K 文件无需重启即可加入共享；每 30 分钟重通告 tracker、DHT 和 KAD 源。除 eD2K TCP 外还启动 OKUDP/1 自有 UDP 回传服务（`OKUDP_PORT`，默认 4665，`--okudp-port -1` 可关），双栈监听 IPv6/IPv4，默认启用 STUN + 公共 BEP15 UDP tracker 打洞寻址（`--okudp-trackers`、`--no-okudp-punch`、`OKUDP_TRACKERS`、`OKUDP_NO_PUNCH` 可调），也可用 `--okudp-rendezvous` / `OKUDP_RENDEZVOUS` 指向自建 OKR 信令，供 okwebview 用 `okudp://<hash>@<ip>:<port>/<name>`、IPv6 地址或 `okudp://<hash>@punch/<name>` 直接按 UDP 拉取共享文件。eD2K 哈希在后台线程计算（分片哈希按文件大小与 mtime 缓存在 `~/.okshareserver-ed2k-cache.json`，重启后直接复用），不阻塞 BT 监听和 KAD UDP 绑定；上传时按 180 KiB 块拆成多个 OP_SENDINGPART 包发送，兼容 aMule 等对单包 2MB 上限的客户端；连上公网 eD2K 服务器并拿到 HighID 时用 OP_OFFERFILES 登记共享文件并周期保活、重发（LowID 服务器自动跳过换下一台），其它客户端用标准电驴链接即可从服务器查到本机源。配置文件为 `/etc/okshareserver.conf`，默认共享目录 `/Home/upload`；同时提供 systemd 单元和 `/etc/init.d/okshareserver` SysV 脚本。
 
 已知限制：BT 种子文件需要先放在共享目录并保证目录结构与种子一致；状态检查目前按文件存在和大小校验，不逐分片重算 SHA1；μTP 仍是最小实现，未实现 Selective ACK 扩展、LEDBAT 延迟拥塞控制和报文大小自适应，真实公网客户端互通仍需现场复测；KAD 与 eD2K 共享沿用 okwebview 的最小实现，不含积分、排队优先级、上传限速和加密握手。
 

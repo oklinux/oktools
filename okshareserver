@@ -24,7 +24,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-VERSION = '0.1.19'
+VERSION = '0.1.21'
 
 # ---------------- ED2K / eMule ----------------
 ED2K_TSIZE = 9728000
@@ -1933,6 +1933,710 @@ class EdShareServer:
 
     def close(self):
         self.closed = True
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+# ---------------- OKUDP/1 自有 UDP 文件传输协议（服务端） ----------------
+# 包头 13 字节：magic 'OKU1' + type u8 + session u32 + seq u32（小端）。
+# T_HELLO(1) 客户端带文件 hash 握手；T_HELLO_ACK(2) 回文件大小/块大小/文件名/分片数；
+# T_HASH_REQ(3)/T_HASH_DATA(4) 按 64 个一片拉 eD2K 分片 hash；
+# T_REQ(5) 负载为若干 (起始块, 块数) 区间；T_DATA(6) seq=块号、负载为块数据；
+# T_ACK(7) seq=首个缺失块（其前全部收到），负载 32 字节位图覆盖 seq..seq+255；
+# T_DONE(8) 客户端完成后通知；T_ERROR(9) 负载为错误文本。
+OKUDP_MAGIC = b'OKU1'
+OKUDP_HELLO = 1
+OKUDP_HELLO_ACK = 2
+OKUDP_HASH_REQ = 3
+OKUDP_HASH_DATA = 4
+OKUDP_REQ = 5
+OKUDP_DATA = 6
+OKUDP_ACK = 7
+OKUDP_DONE = 8
+OKUDP_ERROR = 9
+OKUDP_HDR = struct.Struct('<4sBII')
+OKUDP_BLOCK = 1024
+OKUDP_HASH_CHUNK = 64
+OKUDP_ACK_BITS = 2048
+OKUDP_ACK_BYTES = OKUDP_ACK_BITS // 8
+OKUDP_WINDOW = 2048
+OKUDP_RTO = 0.5
+OKUDP_BURST = 32   # 每轮（约 5ms）每会话最多新发块数，防止一次性灌爆对端接收缓冲
+OKUDP_RETX_BURST = 64  # 每轮最多重传块数，避免超时块一起重发形成重传风暴
+OKUDP_REQ_CHUNK = 64   # 单个 REQ 包最多携带的区间数，保证包长小于覆盖网 MTU
+OKUDP_PUNCH = 10   # 打洞探针，空负载
+
+# OKUDP/1 打洞信令（UDP）：'OKR1' + type u8 + payload
+OKR_MAGIC = b'OKR1'
+OKR_REGISTER = 1   # 共享端注册：16 字节文件 hash，信令按来源地址记下外网映射
+OKR_LOOKUP = 3     # 下载端查询：16 字节文件 hash
+OKR_PEER = 4       # 信令应答：16 字节 hash + 数量 u8 + 若干地址项
+OKR_PUNCH = 5      # 信令通知共享端向下载端外网地址发打洞探针：一项地址
+
+
+def _okr_pack_addr(addr):
+    ip = str(addr[0])
+    port = int(addr[1]) & 0xffff
+    try:
+        ip6 = socket.inet_pton(socket.AF_INET6, ip)
+    except OSError:
+        return struct.pack('>BH', 4, port) + socket.inet_pton(socket.AF_INET, ip)
+    return struct.pack('>BH', 6, port) + ip6
+
+
+def _okr_parse_addr(buf, off=0):
+    if len(buf) < off + 3:
+        return None, len(buf)
+    fam = buf[off]
+    port = struct.unpack_from('>H', buf, off + 1)[0]
+    off += 3
+    if fam == 4:
+        if len(buf) < off + 4:
+            return None, len(buf)
+        return (socket.inet_ntop(socket.AF_INET, buf[off:off + 4]), port), off + 4
+    if fam == 6:
+        if len(buf) < off + 16:
+            return None, len(buf)
+        return (socket.inet_ntop(socket.AF_INET6, buf[off:off + 16]), port), off + 16
+    return None, len(buf)
+
+
+def _okudp_send_any(sock, data, addr):
+    """向双栈 AF_INET6 套接字发 IPv4 目标时转成 IPv4 映射地址。"""
+    host, port = str(addr[0]), int(addr[1])
+    try:
+        if sock.family == socket.AF_INET6:
+            if ':' not in host:
+                tgt = ('::ffff:' + host, port, 0, 0)
+            else:
+                tgt = (host, port, 0, 0)
+        else:
+            tgt = (host, port)
+        sock.sendto(data, tgt)
+    except OSError:
+        pass
+
+
+def _okudp_pkt(typ, session, seq, payload=b''):
+    return OKUDP_HDR.pack(OKUDP_MAGIC, typ, session, seq) + payload
+
+
+
+OKUDP_TRACKERS_DEFAULT = [
+    'udp://tracker.opentrackr.org:1337/announce',
+    'udp://tracker.torrent.eu.org:451/announce',
+]
+OKUDP_STUN_SERVERS = [
+    ('stun.cloudflare.com', 3478),
+    ('stun.l.google.com', 19302),
+]
+
+
+def _okudp_parse_endpoints(spec, default):
+    """解析逗号分隔的 host:port 或 udp://host:port[/announce] 列表。"""
+    if spec is None:
+        items = list(default)
+    else:
+        items = [x.strip() for x in str(spec).split(',') if x.strip()]
+    out = []
+    for it in items:
+        host = port = None
+        if '://' in it:
+            pu = urllib.parse.urlparse(it)
+            host, port = pu.hostname, pu.port or 6969
+        elif it.count(':') == 1:
+            host, port = it.rsplit(':', 1)
+            try:
+                port = int(port)
+            except ValueError:
+                continue
+        elif it:
+            host, port = it, 6969
+        if not host or not port:
+            continue
+        try:
+            ip = socket.gethostbyname(host)
+        except OSError:
+            continue
+        if (ip, int(port)) not in out:
+            out.append((ip, int(port)))
+    return out
+
+
+class OkUdpPuncher:
+    """OKUDP/1 打洞寻址器：同一 UDP 套接字做 STUN 映射发现 + BEP15 UDP tracker
+    登记/查 peer，找到对端外网地址后由调用方发打洞探针与握手。"""
+
+    def __init__(self, sock, hashes, trackers=None, stuns=None,
+                 interval=15.0, on_peers=None, on_log=None):
+        self.sock = sock
+        self.hashes = [h for h in hashes if isinstance(h, bytes) and len(h) == 20]
+        _tr = trackers
+        if _tr is None or str(_tr).strip() == '':
+            _tr = None
+        self.trackers = (_okudp_parse_endpoints(_tr, OKUDP_TRACKERS_DEFAULT)
+                         if str(_tr).strip().lower() != 'off' else [])
+        self.stuns = _okudp_parse_endpoints(
+            ','.join('%s:%d' % (h, p) for h, p in OKUDP_STUN_SERVERS)
+            if stuns is None else stuns, [])
+        self.interval = max(1.0, float(interval))
+        self.on_peers = on_peers
+        self.on_log = on_log
+        self.peer_id = b'-OKUD1-' + os.urandom(12)
+        self.key = random.getrandbits(32)
+        self.mapped = None
+        self._stun_tid = None
+        self._stun_deadline = 0.0
+        self._stun_idx = 0
+        self._pending = {}
+        self._next_cycle = 0.0
+        self._cycle_hashes = []
+        self._cycle_mapped = None
+        self._started = set()
+
+    def _log(self, msg):
+        if self.on_log:
+            try:
+                self.on_log(msg)
+            except Exception:
+                pass
+
+    def _send(self, data, addr):
+        _okudp_send_any(self.sock, data, addr)
+
+    def _send_stun(self, now):
+        if self._stun_idx >= len(self.stuns):
+            self._next_cycle = now + 3.0
+            return
+        ip, port = self.stuns[self._stun_idx]
+        tid = os.urandom(12)
+        self._stun_tid = tid
+        self._stun_deadline = now + 1.5
+        self._send(struct.pack('>HHI12s', 0x0001, 0, 0x2112A442, tid), (ip, port))
+
+    def _ann_pkt(self, task, tid):
+        return struct.pack('>QII20s20sQQQIIIiH',
+                           task['cid'], 1, tid, task['h'], self.peer_id,
+                           0, 1, 0, task['event'], 0, self.key, -1,
+                           int(task['port']) & 0xffff)
+
+    def _after_map(self, now):
+        if not self._cycle_mapped:
+            self._next_cycle = now + 3.0
+            return
+        for addr in self.trackers:
+            tid = random.getrandbits(32)
+            while tid in self._pending or tid == 0:
+                tid = random.getrandbits(32)
+            self._pending[tid] = {'kind': 'connect', 'addr': addr,
+                                  'sent': now, 'attempt': 0}
+            self._send(struct.pack('>QII', 0x41727101980, 0, tid), addr)
+
+    def tick(self, now):
+        if self._stun_tid is not None and now > self._stun_deadline:
+            self._stun_tid = None
+            self._stun_idx += 1
+            self._send_stun(now)
+        for tid, t in list(self._pending.items()):
+            if now - t['sent'] <= 3.0:
+                continue
+            if t['attempt'] < 2:
+                t['attempt'] += 1
+                t['sent'] = now
+                if t['kind'] == 'connect':
+                    self._send(struct.pack('>QII', 0x41727101980, 0, tid),
+                               t['addr'])
+                else:
+                    self._send(self._ann_pkt(t, tid), t['addr'])
+            else:
+                self._pending.pop(tid, None)
+        if self._stun_tid is None and not self._pending and now >= self._next_cycle:
+            self._next_cycle = now + self.interval
+            if self.hashes and self.trackers and self.stuns:
+                self._cycle_hashes = list(self.hashes)
+                self._stun_idx = 0
+                self._cycle_mapped = None
+                self._send_stun(now)
+
+    def on_datagram(self, data, now):
+        if len(data) >= 20 and data[0] == 0x01 and data[1] == 0x01:
+            if self._stun_tid is not None and data[8:20] == self._stun_tid:
+                mapped = _stun_parse_addr(data)
+                if mapped:
+                    self.mapped = mapped
+                    self._cycle_mapped = mapped
+                    self._stun_tid = None
+                    self._log('STUN 映射: %s:%d' % mapped)
+                    self._after_map(now)
+            return True
+        if len(data) >= 8:
+            act, rtid = struct.unpack('>II', data[:8])
+            t = self._pending.get(rtid)
+            if t is None:
+                return False
+            if act == 3:
+                self._pending.pop(rtid, None)
+                return True
+            if act == 0 and t['kind'] == 'connect' and len(data) >= 16:
+                self._pending.pop(rtid, None)
+                cid = struct.unpack('>Q', data[8:16])[0]
+                for h in self._cycle_hashes:
+                    atid = random.getrandbits(32)
+                    while atid in self._pending or atid == 0:
+                        atid = random.getrandbits(32)
+                    ev = 2 if h not in self._started else 0
+                    self._started.add(h)
+                    task = {'kind': 'announce', 'addr': t['addr'],
+                            'sent': now, 'attempt': 0, 'cid': cid,
+                            'h': h, 'port': self._cycle_mapped[1], 'event': ev}
+                    self._pending[atid] = task
+                    self._send(self._ann_pkt(task, atid), task['addr'])
+                return True
+            if act == 1 and t['kind'] == 'announce' and len(data) >= 20:
+                self._pending.pop(rtid, None)
+                body = data[20:]
+                peers = []
+                for i in range(0, len(body) - 5, 6):
+                    ip = socket.inet_ntoa(body[i:i + 4])
+                    prt = struct.unpack('>H', body[i + 4:i + 6])[0]
+                    if 0 < prt < 65536:
+                        peers.append((ip, prt))
+                if peers and self.on_peers:
+                    try:
+                        self.on_peers(peers)
+                    except Exception:
+                        pass
+                return True
+        return False
+
+
+class OkUdpShareServer:
+    """OKUDP/1 回传服务：单 UDP 端口多会话，滑动窗口 + 累积/位图 ACK + 超时重传。"""
+
+    def __init__(self, catalog, port=4665, verbose=False,
+                 block_size=OKUDP_BLOCK, window=OKUDP_WINDOW,
+                 bind_host='0.0.0.0', rendezvous=None, rv_interval=30.0,
+                 punch=True, trackers=None, punch_interval=15.0):
+        self.catalog = catalog
+        self.verbose = verbose
+        self.block_size = block_size
+        self.window = window
+        self.max_burst = OKUDP_BURST
+        self.max_retx = OKUDP_RETX_BURST
+        self.closed = False
+        self.rv_addr = None
+        self.rv_interval = max(5.0, float(rv_interval))
+        self.rv_next = 0.0
+        self.rv_logged = False
+        if rendezvous:
+            try:
+                rh, rp = str(rendezvous).rsplit(':', 1)
+                self.rv_addr = (socket.gethostbyname(rh), int(rp))
+            except Exception:
+                self.rv_addr = None
+        # 优先双栈 :: 监听，IPv4 映射地址和原生 IPv6 都能收发；失败再退回纯 IPv4
+        self.sock = None
+        self.family = socket.AF_INET6
+        if bind_host in ('', '0.0.0.0', '::') and hasattr(socket, 'IPV6_V6ONLY'):
+            try:
+                sk = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+                sk.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                sk.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sk.bind(('::', port))
+                self.sock = sk
+            except OSError:
+                try:
+                    sk.close()
+                except Exception:
+                    pass
+        if self.sock is None:
+            self.family = socket.AF_INET
+            self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            except OSError:
+                pass
+            try:
+                self.sock.bind((bind_host or '0.0.0.0', port))
+            except OSError:
+                self.sock.bind((bind_host or '0.0.0.0', 0))
+        self.port = self.sock.getsockname()[1]
+        self.sock.setblocking(False)
+        self.sessions = {}
+        self.puncher = None
+        self.punch_targets = {}
+        self._target_next = 0.0
+        if punch and str(trackers).lower() != 'off':
+            try:
+                self.puncher = OkUdpPuncher(
+                    self.sock, [], trackers=trackers,
+                    interval=punch_interval,
+                    on_peers=self._on_punch_peers,
+                    on_log=print if verbose else None)
+                if not self.puncher.trackers:
+                    self.puncher = None
+            except Exception:
+                self.puncher = None
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _send(self, typ, sess, seq, payload, addr):
+        _okudp_send_any(self.sock, _okudp_pkt(typ, sess['sid'], seq, payload), addr)
+
+    def _rv_register(self, now):
+        n = 0
+        for h in list(self.catalog.keys()):
+            if isinstance(h, bytes) and len(h) == 16:
+                _okudp_send_any(self.sock, OKR_MAGIC + bytes([OKR_REGISTER]) + h,
+                                self.rv_addr)
+                n += 1
+        self.rv_next = now + (self.rv_interval if n else 3.0)
+        if n and not self.rv_logged:
+            self.rv_logged = True
+            print('OKUDP 打洞信令已注册: %s:%d（%d 个文件）' % (
+                self.rv_addr[0], self.rv_addr[1], n))
+
+    def _on_okr_packet(self, data):
+        if len(data) < 5 or data[4] != OKR_PUNCH:
+            return
+        target, _ = _okr_parse_addr(data, 5)
+        if not target:
+            return
+        pkt = _okudp_pkt(OKUDP_PUNCH, 0, 0)
+        for _ in range(3):
+            _okudp_send_any(self.sock, pkt, target)
+
+    def _on_punch_peers(self, peers):
+        now = time.time()
+        pkt = _okudp_pkt(OKUDP_PUNCH, 0, 0)
+        my_ip = self.puncher.mapped[0] if self.puncher and self.puncher.mapped else None
+        my_port = self.puncher.mapped[1] if self.puncher and self.puncher.mapped else None
+        for ip, port in peers:
+            if ip == my_ip and port == my_port:
+                continue
+            self.punch_targets[(ip, port)] = now + 60.0
+            for _ in range(3):
+                _okudp_send_any(self.sock, pkt, (ip, port))
+
+    def _punch_tick(self, now):
+        if self.puncher is not None:
+            self.puncher.hashes = [
+                hashlib.sha1(b'okudp/1:' + h).digest()
+                for h in list(self.catalog)
+                if isinstance(h, bytes) and len(h) == 16]
+            self.puncher.tick(now)
+        if self.punch_targets and now >= self._target_next:
+            self._target_next = now + 2.0
+            pkt = _okudp_pkt(OKUDP_PUNCH, 0, 0)
+            for a, exp in list(self.punch_targets.items()):
+                if exp < now:
+                    self.punch_targets.pop(a, None)
+                else:
+                    _okudp_send_any(self.sock, pkt, a)
+
+    def _send_hash(self, sess, idx):
+        parts = sess['parts']
+        chunk = parts[idx * OKUDP_HASH_CHUNK:(idx + 1) * OKUDP_HASH_CHUNK]
+        self._send(OKUDP_HASH_DATA, sess, idx, b''.join(chunk), sess['addr'])
+
+    def _send_data(self, sess, blk):
+        bs = self.block_size
+        off = blk * bs
+        want = min(bs, sess['size'] - off)
+        if want <= 0:
+            return False
+        try:
+            data = os.pread(sess['fd'], want, off)
+        except OSError:
+            data = b''
+        if len(data) != want:
+            return False
+        self._send(OKUDP_DATA, sess, blk, data, sess['addr'])
+        sess['inflight'][blk] = time.time()
+        sess['pkts'] += 1
+        return True
+
+    def _loop(self):
+        while not self.closed:
+            try:
+                r, _, _ = select.select([self.sock], [], [], 0.005)
+            except (OSError, ValueError):
+                return
+            if r:
+                while True:
+                    try:
+                        data, addr = self.sock.recvfrom(65535)
+                    except OSError:
+                        break
+                    try:
+                        self._on_packet(data, addr)
+                    except Exception:
+                        pass
+            now = time.time()
+            for key, sess in list(self.sessions.items()):
+                if now - sess['seen'] > 90:
+                    self._close_session(key)
+                    continue
+                try:
+                    self._pump(sess, now)
+                except Exception:
+                    self._close_session(key)
+            if self.rv_addr and now >= self.rv_next:
+                try:
+                    self._rv_register(now)
+                except Exception:
+                    self.rv_next = now + 3.0
+            try:
+                self._punch_tick(now)
+            except Exception:
+                pass
+
+    def _pump(self, sess, now):
+        sent = 0
+        while (len(sess['inflight']) < self.window and
+               sent < self.max_burst):
+            runs = sess['runs']
+            while sess['run_i'] < len(runs) and sess['cur'] >= runs[sess['run_i']][1]:
+                sess['run_i'] += 1
+                if sess['run_i'] < len(runs):
+                    sess['cur'] = runs[sess['run_i']][0]
+            if sess['run_i'] >= len(runs):
+                break
+            blk = sess['cur']
+            sess['cur'] += 1
+            if not self._send_data(sess, blk):
+                break
+            sent += 1
+        if sess['inflight']:
+            rto = sess['rto']
+            n_retx = 0
+            for blk, ts in list(sess['inflight'].items()):
+                if now - ts >= rto:
+                    self._send_data(sess, blk)
+                    sess['retrans'] += 1
+                    n_retx += 1
+                    if n_retx >= self.max_retx:
+                        break
+
+    def _on_packet(self, data, addr):
+        if len(data) >= 4 and data[:4] == OKR_MAGIC:
+            self._on_okr_packet(data)
+            return
+        if (self.puncher is not None and len(data) >= 8 and
+                data[:4] != OKUDP_MAGIC):
+            try:
+                if self.puncher.on_datagram(data, time.time()):
+                    return
+            except Exception:
+                pass
+        if len(data) < OKUDP_HDR.size:
+            return
+        magic, typ, sid, seq = OKUDP_HDR.unpack_from(data)
+        if magic != OKUDP_MAGIC:
+            return
+        key = (addr, sid)
+        if typ == OKUDP_HELLO:
+            h = data[OKUDP_HDR.size:OKUDP_HDR.size + 16]
+            info = self.catalog.get(h)
+            tmp = {'sid': sid, 'addr': addr}
+            if info is None:
+                self._send(OKUDP_ERROR, tmp, 0, '文件未共享'.encode('utf-8'), addr)
+                return
+            try:
+                fd = os.open(info['path'], os.O_RDONLY)
+            except OSError as e:
+                self._send(OKUDP_ERROR, tmp, 0, ('打开失败: %s' % e).encode('utf-8'), addr)
+                return
+            old = self.sessions.pop(key, None)
+            if old is not None:
+                try:
+                    os.close(old['fd'])
+                except OSError:
+                    pass
+            bs = self.block_size
+            size = info['size']
+            name = info['name'].encode('utf-8', 'replace')
+            parts = info['parts']
+            sess = {
+                'sid': sid, 'addr': addr, 'info': info, 'fd': fd,
+                'size': size, 'parts': parts,
+                'runs': [], 'run_i': 0, 'cur': 0,
+                'inflight': {}, 'seen': time.time(),
+                'req_got': {}, 'req_total': None,
+                'pkts': 0, 'retrans': 0, 'rto': OKUDP_RTO,
+                't0': time.time(),
+            }
+            self.sessions[key] = sess
+            print('OKUDP 客户端接入: %s:%d 文件 %s (%d 字节)' % (
+                addr[0], addr[1], info['name'], size))
+            pl = struct.pack('<QIHI', size, bs, len(name), len(parts)) + name
+            self._send(OKUDP_HELLO_ACK, sess, 0, pl, addr)
+            return
+        sess = self.sessions.get(key)
+        if sess is None:
+            return
+        sess['seen'] = time.time()
+        if typ == OKUDP_HASH_REQ:
+            n = (len(sess['parts']) + OKUDP_HASH_CHUNK - 1) // OKUDP_HASH_CHUNK
+            if seq < n:
+                self._send_hash(sess, seq)
+        elif typ == OKUDP_REQ:
+            # REQ 负载：<IHH> 总区间数, 分片序号, 本包区间数 + 若干 <II> (起始块, 块数)
+            # 区间多时拆成多个小包发送，服务端收齐后一次性启用新的拉取计划
+            p = OKUDP_HDR.size
+            if len(data) >= p + 8:
+                total, cidx, nrun = struct.unpack_from('<IHH', data, p)
+                p += 8
+                nblocks = (sess['size'] + self.block_size - 1) // self.block_size
+                runs_in = []
+                for _ in range(nrun):
+                    if len(data) < p + 8:
+                        break
+                    st, cnt = struct.unpack_from('<II', data, p)
+                    p += 8
+                    en = min(nblocks, st + cnt)
+                    if st < en:
+                        runs_in.append((st, en))
+                if total <= 0 or total > 65535:
+                    return
+                if cidx == 0 and 0 not in sess['req_got']:
+                    sess['req_got'] = {}
+                    sess['req_total'] = total
+                if sess['req_total'] == total and cidx < total:
+                    sess['req_got'][cidx] = runs_in
+                    if len(sess['req_got']) >= total:
+                        runs = []
+                        for i in range(total):
+                            runs.extend(sess['req_got'].get(i, []))
+                        sess['req_got'] = {}
+                        sess['req_total'] = None
+                        runs.sort()
+                        sess['runs'] = runs
+                        sess['run_i'] = 0
+                        sess['cur'] = runs[0][0] if runs else 0
+                        sess['inflight'].clear()
+        elif typ == OKUDP_ACK:
+            base = seq
+            for blk in [b for b in sess['inflight'] if b < base]:
+                sess['inflight'].pop(blk, None)
+            if len(data) >= OKUDP_HDR.size + OKUDP_ACK_BYTES:
+                bits = int.from_bytes(data[OKUDP_HDR.size:OKUDP_HDR.size + OKUDP_ACK_BYTES],
+                                      'little')
+                if bits:
+                    for i in range(OKUDP_ACK_BITS):
+                        if bits >> i & 1:
+                            sess['inflight'].pop(base + i, None)
+        elif typ == OKUDP_DONE:
+            dt = max(0.001, time.time() - sess['t0'])
+            print('OKUDP 传输结束: %s:%d %s，发包 %d（重传 %d），%.1fs，%.0f KB/s' % (
+                addr[0], addr[1], sess['info']['name'], sess['pkts'],
+                sess['retrans'], dt,
+                sess['pkts'] * self.block_size / 1024.0 / dt))
+            self._close_session(key)
+
+    def _close_session(self, key):
+        sess = self.sessions.pop(key, None)
+        if sess is None:
+            return
+        try:
+            os.close(sess['fd'])
+        except OSError:
+            pass
+
+    def close(self):
+        self.closed = True
+        for key in list(self.sessions):
+            self._close_session(key)
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class OkUdpRendezvousServer:
+    """OKUDP/1 打洞信令服务：共享端定期注册，下载端查询时牵线并触发双端打洞。"""
+
+    def __init__(self, port=4666, bind_host='0.0.0.0', ttl=120, verbose=False):
+        self.ttl = max(10, int(ttl))
+        self.verbose = verbose
+        self.regs = {}
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind((bind_host, port))
+        self.port = self.sock.getsockname()[1]
+        self.sock.setblocking(False)
+
+    def _peers(self, h, now):
+        d = self.regs.get(h)
+        if not d:
+            return []
+        for a, exp in list(d.items()):
+            if exp < now:
+                d.pop(a, None)
+        return list(d.keys())
+
+    def _handle(self, data, addr, now):
+        if len(data) < 5 or data[:4] != OKR_MAGIC:
+            return
+        typ = data[4]
+        addr = (addr[0], addr[1])
+        if typ == OKR_REGISTER and len(data) >= 21:
+            h = data[5:21]
+            self.regs.setdefault(h, {})[addr] = now + self.ttl
+            if self.verbose:
+                print('信令注册: %s:%d %s' % (addr[0], addr[1], h.hex().upper()))
+        elif typ == OKR_LOOKUP and len(data) >= 21:
+            h = data[5:21]
+            peers = self._peers(h, now)
+            pl = h + bytes([min(4, len(peers))]) + b''.join(
+                _okr_pack_addr(a) for a in peers[:4])
+            try:
+                self.sock.sendto(OKR_MAGIC + bytes([OKR_PEER]) + pl, addr)
+            except OSError:
+                pass
+            trigger = OKR_MAGIC + bytes([OKR_PUNCH]) + _okr_pack_addr(addr)
+            for pa in peers[:4]:
+                for _ in range(2):
+                    try:
+                        self.sock.sendto(trigger, pa)
+                    except OSError:
+                        pass
+            if self.verbose:
+                print('信令查寻: %s:%d %s → %d 个候选' % (
+                    addr[0], addr[1], h.hex().upper(), len(peers)))
+        elif typ == 0:
+            try:
+                self.sock.sendto(OKR_MAGIC + b'\x01', addr)
+            except OSError:
+                pass
+
+    def serve_forever(self):
+        while True:
+            try:
+                r, _, _ = select.select([self.sock], [], [], 0.5)
+            except (OSError, KeyboardInterrupt):
+                return
+            now = time.time()
+            if r:
+                while True:
+                    try:
+                        data, addr = self.sock.recvfrom(4096)
+                    except OSError:
+                        break
+                    try:
+                        self._handle(data, addr, now)
+                    except Exception:
+                        pass
+            for h in list(self.regs):
+                d = self.regs[h]
+                for a in [a for a, exp in d.items() if exp < now]:
+                    d.pop(a, None)
+                if not d:
+                    self.regs.pop(h, None)
+
+    def close(self):
         try:
             self.sock.close()
         except OSError:
@@ -4676,11 +5380,18 @@ class ShareServer:
                  ed2k_port=4662, kad_port=4672, use_dht=True, use_kad=True,
                  announce=None, iface=None, stun_server=None, punch=True,
                  verbose=True, rescan_interval=300, reannounce_interval=1800,
-                 max_file_size=256 * 1024 * 1024 * 1024, use_utp=True):
+                 max_file_size=256 * 1024 * 1024 * 1024, use_utp=True,
+                 okudp_port=4665, okudp_rendezvous=None,
+                 okudp_punch=True, okudp_trackers=''):
         self.share_dir = share_dir
         self.bt_port = bt_port
         self.ed2k_port = ed2k_port
         self.kad_port = kad_port
+        self.okudp_port = okudp_port
+        self.okudp_rendezvous = okudp_rendezvous
+        self.okudp_punch = okudp_punch
+        self.okudp_trackers = okudp_trackers
+        self.okudp_server = None
         self.use_dht = use_dht
         self.use_kad = use_kad
         self.announce = announce
@@ -4781,6 +5492,16 @@ class ShareServer:
     def load_ed2k(self):
         catalog = {}
         self.ed_server = EdShareServer(catalog, self.ed2k_port, None, self.verbose)
+        if self.okudp_port is not None and self.okudp_port >= 0:
+            try:
+                self.okudp_server = OkUdpShareServer(
+                    catalog, self.okudp_port, self.verbose,
+                    rendezvous=self.okudp_rendezvous,
+                    punch=self.okudp_punch, trackers=self.okudp_trackers)
+                print('OKUDP/1 回传服务已启动，UDP %d' % self.okudp_server.port)
+            except Exception as e:
+                print('OKUDP 服务启动失败: %s' % e)
+                self.okudp_server = None
         self.ensure_kad()
         self.ensure_ed2k_publisher()
         self._start_ed_hash_worker()
@@ -4938,6 +5659,8 @@ class ShareServer:
             s.close()
         if self.ed_pub:
             self.ed_pub.close()
+        if self.okudp_server:
+            self.okudp_server.close()
         if self.ed_server:
             self.ed_server.close()
         if self.kad:
@@ -5067,6 +5790,19 @@ def _env_int(name, default):
         return default
 
 
+def cmd_rendezvous(args):
+    rv = OkUdpRendezvousServer(port=args.port, ttl=args.ttl, verbose=args.verbose)
+    print('OKUDP 打洞信令服务已启动，UDP %d' % rv.port)
+    sys.stdout.flush()
+    try:
+        rv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        rv.close()
+    return 0
+
+
 def cmd_serve(args):
     server = ShareServer(args.dir, bt_port=args.bt_port,
                          ed2k_port=args.ed2k_port, kad_port=args.kad_port,
@@ -5076,7 +5812,11 @@ def cmd_serve(args):
                          verbose=args.verbose,
                          rescan_interval=args.rescan_interval,
                          reannounce_interval=args.reannounce_interval,
-                         use_utp=not args.no_utp)
+                         use_utp=not args.no_utp,
+                         okudp_port=args.okudp_port,
+                         okudp_rendezvous=args.okudp_rendezvous,
+                         okudp_punch=not args.no_okudp_punch,
+                         okudp_trackers=args.okudp_trackers)
     server.serve()
     return 0
 
@@ -5100,6 +5840,18 @@ def main():
     p.add_argument('--kad-port', type=int,
                    default=int(os.environ.get('KAD_PORT', 4672)),
                    help='KAD UDP 端口，默认 4672')
+    p.add_argument('--okudp-port', type=int,
+                   default=int(os.environ.get('OKUDP_PORT', 4665)),
+                   help='OKUDP 自有 UDP 传输端口，默认 4665（-1 禁用）')
+    p.add_argument('--okudp-rendezvous',
+                   default=os.environ.get('OKUDP_RENDEZVOUS', ''),
+                   help='OKUDP 打洞信令地址 host:port，配置后会定期注册外网 UDP 映射')
+    p.add_argument('--okudp-trackers',
+                   default=os.environ.get('OKUDP_TRACKERS', ''),
+                   help='OKUDP 打洞用 UDP tracker 列表（逗号分隔），off 禁用；留空用内置公共 tracker')
+    p.add_argument('--no-okudp-punch', action='store_true',
+                   default=os.environ.get('OKUDP_NO_PUNCH', '') in ('1', 'yes', 'true'),
+                   help='禁用 OKUDP 打洞寻址（STUN + UDP tracker）')
     p.add_argument('--announce', default=os.environ.get('ANNOUNCE', ''),
                    help='BT tracker 地址，逗号分隔')
     p.add_argument('--bind-iface', default=os.environ.get('BIND_IFACE', ''),
@@ -5126,6 +5878,14 @@ def main():
                    help='重通告 tracker/DHT/KAD 的间隔秒数，默认 1800')
     p.add_argument('-v', '--verbose', action='store_true')
     p.set_defaults(func=cmd_serve)
+
+    rv = sub.add_parser('rendezvous', help='启动 OKUDP 打洞信令服务')
+    rv.add_argument('--port', type=int, default=_env_int('OKUDP_RV_PORT', 4666),
+                    help='信令 UDP 端口，默认 4666')
+    rv.add_argument('--ttl', type=int, default=_env_int('OKUDP_RV_TTL', 120),
+                    help='共享端注册过期秒数，默认 120')
+    rv.add_argument('-v', '--verbose', action='store_true')
+    rv.set_defaults(func=cmd_rendezvous)
 
     g = sub.add_parser('gen-torrent', help='生成 BT 种子')
     g.add_argument('source', help='文件或目录')

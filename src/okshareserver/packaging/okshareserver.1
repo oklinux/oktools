@@ -1,4 +1,4 @@
-.TH OKSHARESERVER 1 "2026-12-19" "okshareserver 0.1.6" "User Commands"
+.TH OKSHARESERVER 1 "2026-12-21" "okshareserver 0.1.21" "User Commands"
 .SH NAME
 okshareserver \- BT/eD2K/KAD long-term seeding service
 .SH SYNOPSIS
@@ -7,7 +7,8 @@ okshareserver \- BT/eD2K/KAD long-term seeding service
 .RI [ options ]
 .SH DESCRIPTION
 okshareserver 从 okwebview 的共享与下载模块拆出，纯 Python 标准库实现。
-默认扫描 /Home/upload，长时间做种已有 BT 种子，并通过 eD2K TCP 与 eMule KAD 共享文件。
+默认扫描 /Home/upload，长时间做种已有 BT 种子，通过 eD2K TCP 与 eMule KAD 共享文件，
+并提供 OKUDP/1 私有 UDP 文件回传服务（IPv6/IPv4 双栈、STUN + UDP tracker 打洞）。
 .PP
 Commands:
 .TP
@@ -25,6 +26,9 @@ Commands:
 .TP
 .B status
 汇总 BT 种子完整性、缺失文件和 eD2K 文件数量。
+.TP
+.B rendezvous
+启动 OKUDP 打洞信令（OKR）服务，供客户端 punch 模式查询对端公网 UDP 地址；配合 --port 与 --ttl 使用。
 .SH FILES
 .TP
 .I /etc/okshareserver.conf
@@ -32,6 +36,19 @@ Commands:
 .TP
 .I /Home/upload
 默认共享文件存放目录。
+.SH ENVIRONMENT
+.TP
+.I OKUDP_PORT
+OKUDP/1 回传监听端口，默认 4665（-1 禁用）。
+.TP
+.I OKUDP_RENDEZVOUS
+OKR 信令服务地址 host:port；设置后定期向信令注册外网映射。
+.TP
+.I OKUDP_TRACKERS
+OKUDP 打洞用 BEP15 UDP tracker 列表（逗号分隔），off 禁用，留空用内置公共 tracker。
+.TP
+.I OKUDP_NO_PUNCH
+设为 1/yes/true 时关闭 OKUDP 打洞寻址。
 .SH SEE ALSO
 .BR systemctl (8),
 .BR update-rc.d (8)
