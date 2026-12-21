@@ -22,7 +22,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-VERSION = '0.1.11'
+VERSION = '0.1.12'
 
 # ---------------- ED2K / eMule ----------------
 ED2K_TSIZE = 9728000
@@ -2495,7 +2495,8 @@ class BTClient(object):
                 sock.sendall(_bt_msg(sock, 20, bytes([my_id]) + bencode(req)))
             while len(buf) < n and time.time() < deadline:
                 mid, payload = _bt_read(sock, max(1, deadline - time.time()))
-                if mid != 20 or not payload or payload[0] != my_id:
+                # 对端回包用的 ID 是我们在 _send_ext 里通告的 1，不是对端自己的 my_id。
+                if mid != 20 or not payload or payload[0] != 1:
                     continue
                 d, used = bdecode(payload[1:])
                 if d.get(b'msg_type') == 1:
@@ -2571,13 +2572,19 @@ class BTClient(object):
         count = (total + 16383) // 16384
         if msg_type != 0:
             return
+        # BEP 10：回包用的扩展 ID 必须是对端在它扩展握手 m 里通告的 ut_metadata 值，
+        # 不能写死我方的 1，否则迅雷等客户端认不出回包。
+        remote_m = ((self.ext.get(sock) or {}).get(b'm') or {})
+        reply_id = remote_m.get(b'ut_metadata')
+        if not isinstance(reply_id, int) or isinstance(reply_id, bool):
+            reply_id = 1
         if piece < 0 or piece >= count:
             resp = {b'msg_type': 2, b'piece': piece}
-            sock.sendall(_bt_msg(sock, 20, b'\x01' + bencode(resp)))
+            sock.sendall(_bt_msg(sock, 20, bytes([reply_id]) + bencode(resp)))
             return
         chunk = self.info_raw[piece * 16384:(piece + 1) * 16384]
         resp = {b'msg_type': 1, b'piece': piece, b'total_size': total}
-        sock.sendall(_bt_msg(sock, 20, b'\x01' + bencode(resp) + chunk))
+        sock.sendall(_bt_msg(sock, 20, bytes([reply_id]) + bencode(resp) + chunk))
 
     def _handle_ext(self, sock, payload):
         if not payload:
