@@ -24,7 +24,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-VERSION = '0.1.16'
+VERSION = '0.1.17'
 
 # ---------------- ED2K / eMule ----------------
 ED2K_TSIZE = 9728000
@@ -386,12 +386,13 @@ def _kad_tag_str(tid, val):
     return b'\x02' + struct.pack('<H', 1) + bytes([tid]) + struct.pack('<H', len(val)) + val
 
 
-def _kad_read_tags(pl, p):
+def _kad_read_tags(pl, p, max_tags=None):
     """解析 eMule/aMule 标签列表：type(1) + name(2字节长度+字节，长度为1时即 nameID) + value。
-    支持 UINT8/UINT16/UINT32/UINT64/STRING/BSOB/BLOB/HASH16/STR1-16 等线上类型。"""
+    支持 UINT8/UINT16/UINT32/UINT64/STRING/BSOB/BLOB/HASH16/STR1-16 等线上类型。
+    max_tags 给定时最多解析这么多个标签（多条目数据包必须按条目计数截断）。"""
     tags = []
     n = len(pl)
-    while p < n:
+    while p < n and (max_tags is None or len(tags) < max_tags):
         typ = pl[p]
         p += 1
         if p + 2 > n:
@@ -694,8 +695,20 @@ class EdKadNode:
             # KADEMLIA2_REQ: type(1) + target(16) + check(16)
             if len(pl) >= 17:
                 target = pl[1:17]
-                self._send(KAD_RES, target + struct.pack('<B', 0) +
-                           self._pack_contacts(self.closest(target, 16), 16), addr)
+                # KADEMLIA2_RES: target(16) + count(u8) + count*(id16+ip4+udp2+tcp2+ver1)
+                cs = self.closest(target, 16)
+                out = b''
+                n = 0
+                for nid, v in cs[:16]:
+                    try:
+                        ipb = socket.inet_aton(v[0])
+                    except OSError:
+                        continue
+                    out += nid + ipb + struct.pack(
+                        '<HHB', int(v[1]) & 0xffff, int(v[2]) & 0xffff,
+                        int(v[3]) & 0xff)
+                    n += 1
+                self._send(KAD_RES, target + struct.pack('<B', n) + out, addr)
         elif op == KAD_SEARCH_SOURCE_REQ:
             # target(16) + start(2) + filesize(8)
             self._handle_search_source_req(pl, addr)
@@ -706,20 +719,20 @@ class EdKadNode:
             self._send(KAD_PONG, struct.pack('<H', addr[1] & 0xffff), addr)
 
     def _source_tags(self, info):
-        tag = [_kad_tag_int8(KAD_TAG_SOURCETYPE, info.get('stype', 1) or 1)]
+        tags = [_kad_tag_int8(KAD_TAG_SOURCETYPE, info.get('stype', 1) or 1)]
         ip = info.get('ip') or ''
         try:
             ipv = struct.unpack('<I', socket.inet_aton(ip))[0]
-            tag.append(_kad_tag_int32(KAD_TAG_SOURCEIP, ipv))
+            tags.append(_kad_tag_int32(KAD_TAG_SOURCEIP, ipv))
         except OSError:
             pass
-        tag += [
+        tags += [
             _kad_tag_int16(KAD_TAG_SOURCEPORT, info.get('tcp', 0) or 0),
             _kad_tag_int16(KAD_TAG_SOURCEUPORT, info.get('udp', 0) or 0),
             _kad_tag_int32(KAD_TAG_FILESIZE, info.get('size', 0) or 0),
             _kad_tag_str(KAD_TAG_FILENAME, info.get('name', '') or ''),
         ]
-        return b''.join(tag)
+        return len(tags), b''.join(tags)
 
     def _handle_publish_source_req(self, pl, addr):
         """接收邻近节点发来的源发布：自身 ID 距 filehash 在容差内才落库并回 PUBLISH_RES。"""
@@ -730,7 +743,7 @@ class EdKadNode:
         if (self._xor_dist(self.node_id, file16) >> 96) > KAD_SEARCH_TOLERANCE:
             return
         ntag = pl[32]
-        tags, _p = _kad_read_tags(pl[33:], 0)
+        tags, _p = _kad_read_tags(pl[33:], 0, ntag)
         info = {'ip': addr[0], 'tcp': 0, 'udp': 0, 'size': 0, 'name': '',
                 'stype': 0, 'ts': time.time()}
         for tid, val in tags[:ntag]:
@@ -776,7 +789,8 @@ class EdKadNode:
                 continue
             if fsize and info.get('size') and info['size'] != fsize:
                 continue
-            entries += sid + bytes([5]) + self._source_tags(info)
+            ntags, tags_blob = self._source_tags(info)
+            entries += sid + bytes([ntags]) + tags_blob
             cnt += 1
             if cnt >= 50:
                 break
@@ -954,8 +968,7 @@ class EdKadNode:
                 p += 1
                 ip = from_addr[0]
                 tcp = 0
-                tags, used = _kad_read_tags(pl, p)
-                p += used
+                tags, p = _kad_read_tags(pl, p, ntags)  # 返回解析后的绝对偏移
                 for tid, val in tags[:ntags]:
                     if tid == KAD_TAG_SOURCEIP:
                         if isinstance(val, bytes) and len(val) >= 4:
