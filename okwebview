@@ -2499,11 +2499,11 @@ def run_ed2k(link, out=None, threads=4, timeout=10, verbose=False,
             return True
     if via_okudp:
         src = okudp_source or os.environ.get('OKUDP_SOURCE') or 'punch'
-        urln = urllib.parse.quote(name or 'file')
-        olink = 'okudp://%s@%s/%s' % (fhash, src, urln)
+        olink = _okudp_make_link(fhash, name, src)
         print('ed2k 经 OKUDP 传输: %s  源 %s' % (fhash, src))
         return bool(run_okudp(olink, out=path, verbose=verbose, timeout=timeout,
-                              rendezvous=okudp_rv, trackers=okudp_trackers))
+                              rendezvous=okudp_rv, trackers=okudp_trackers,
+                              sources=src))
     nparts = max(1, (size + ED2K_TSIZE - 1) // ED2K_TSIZE)
 
     servers = [] if peers_extra else ed2k_load_servers(verbose)
@@ -3140,9 +3140,113 @@ def okudp_parse(link):
     return h, u.hostname, port, name, rv
 
 
+OKUDP_PUNCH_WORDS = ('punch', 'rdv', 'rendezvous', 'tracker')
+OKUDP_MAX_PEERS = 8
+
+
+def _okudp_norm_addr(a):
+    try:
+        if isinstance(a, (tuple, list)):
+            host = str(a[0])
+            port = int(a[1])
+        else:
+            host, port = str(a).rsplit(':', 1)
+            port = int(port)
+        if host.lower().startswith('::ffff:') and '.' in host:
+            host = host[7:]
+        if ':' in host:
+            try:
+                host = socket.inet_ntop(socket.AF_INET6,
+                                        socket.inet_pton(socket.AF_INET6, host))
+            except OSError:
+                pass
+        else:
+            try:
+                host = socket.inet_ntoa(socket.inet_aton(host))
+            except OSError:
+                pass
+        return (host, port)
+    except Exception:
+        return None
+
+
+def _okudp_parse_endpoint(spec, default_port=4665):
+    """解析 host[:port]、[IPv6]:port、IPv6 字面量或 udp://host:port，返回 (ip, port, family)。"""
+    tok = str(spec or '').strip()
+    if not tok:
+        return None
+    host = None
+    port = default_port
+    try:
+        if '://' in tok:
+            u = urllib.parse.urlparse(tok)
+            host = u.hostname
+            port = u.port or default_port
+        elif tok.startswith('['):
+            m = re.match(r'^\[([^\]]+)\](?::(\d+))?$', tok)
+            if not m:
+                return None
+            host = m.group(1)
+            port = int(m.group(2) or default_port)
+        elif tok.count(':') == 1:
+            host, ps = tok.rsplit(':', 1)
+            port = int(ps)
+        else:
+            host = tok
+    except Exception:
+        return None
+    if not host or not (0 < int(port) < 65536):
+        return None
+    try:
+        infos = socket.getaddrinfo(host, int(port), 0, socket.SOCK_DGRAM)
+    except OSError:
+        return None
+    pick = None
+    if ':' in host:
+        for inf in infos:
+            if inf[0] == socket.AF_INET6:
+                pick = inf
+                break
+    if pick is None:
+        for inf in infos:
+            if inf[0] == socket.AF_INET:
+                pick = inf
+                break
+    if pick is None:
+        pick = infos[0]
+    ip = pick[4][0]
+    if pick[0] == socket.AF_INET6 and ip.lower().startswith('::ffff:') and '.' in ip:
+        ip = ip[7:]
+    return (ip, int(port), pick[0])
+
+
+def _okudp_source_tokens(spec):
+    if not spec:
+        return []
+    if isinstance(spec, (list, tuple)):
+        return [str(x).strip() for x in spec if str(x).strip()]
+    return [x.strip() for x in re.split(r'[,\s]+', str(spec)) if x.strip()]
+
+
+def _okudp_make_link(hhex, name, sources):
+    """为 BT/eD2K 文件构造带首个来源的 okudp 链接；sources 可含多个逗号分隔节点或 punch。"""
+    toks = _okudp_source_tokens(sources)
+    direct = [t for t in toks if t.lower() not in OKUDP_PUNCH_WORDS]
+    host = direct[0] if direct else 'punch'
+    if host.startswith('udp://') or host.startswith('okudp://'):
+        u = urllib.parse.urlparse(host)
+        host = u.hostname or 'punch'
+        if u.port:
+            host = ('[%s]:%d' % (host, u.port)) if ':' in host else ('%s:%d' % (host, u.port))
+    elif not host.startswith('[') and host.count(':') > 1:
+        host = '[%s]' % host
+    return 'okudp://%s@%s/%s' % (hhex, host, urllib.parse.quote(name or ''))
+
+
 def run_okudp(link, out=None, verbose=False, bind=None, timeout=15,
-              rendezvous=None, trackers=None, punch=True, verify_hash=True):
-    """OKUDP/1 下载：IPv4/IPv6 直连或打洞信令寻址，UDP 滑动窗口拉取 + eD2K 校验。"""
+              rendezvous=None, trackers=None, punch=True, verify_hash=True,
+              sources=None):
+    """OKUDP/1 下载：支持多节点直连（sources 逗号分隔）/打洞发现，多节点并行分块拉取。"""
     try:
         sys.stdout.reconfigure(line_buffering=True)
     except Exception:
@@ -3150,40 +3254,61 @@ def run_okudp(link, out=None, verbose=False, bind=None, timeout=15,
     import select as _select
     hhex, host, port, urlname, link_rv = okudp_parse(link)
     rv_str = link_rv or rendezvous or os.environ.get('OKUDP_RENDEZVOUS', '')
-    rv_addr = None
-    if rv_str:
-        try:
-            rh, rp = rv_str.rsplit(':', 1)
-            rv_addr = (socket.gethostbyname(rh), int(rp))
-        except Exception:
-            print('okudp 信令地址无效: %s' % rv_str)
-            rv_addr = None
     fhash = bytes.fromhex(hhex)
-    punch_mode = str(host).lower() in ('punch', 'rdv', 'rendezvous', 'tracker')
-    addr = None
+    link_punch = str(host).lower() in OKUDP_PUNCH_WORDS
+    targets = []
+    target_fams = set()
+
+    def add_target(ep):
+        if not ep:
+            return
+        ip, prt, fam = ep
+        na = (ip, int(prt))
+        if len(targets) >= OKUDP_MAX_PEERS:
+            return
+        for old in targets:
+            if _okudp_same_addr(old, na):
+                return
+        targets.append(na)
+        target_fams.add(fam)
+
+    if not link_punch:
+        ltok = ('[%s]:%d' % (host, port)) if ':' in str(host) else ('%s:%d' % (host, port))
+        add_target(_okudp_parse_endpoint(ltok, int(port)))
+    punch_requested = link_punch
+    if sources:
+        for tok in _okudp_source_tokens(sources):
+            if tok.lower() in OKUDP_PUNCH_WORDS:
+                punch_requested = True
+                continue
+            ep = _okudp_parse_endpoint(tok, 4665)
+            if ep:
+                add_target(ep)
+            else:
+                print('okudp 忽略无效来源: %s' % tok)
+    if not targets and not punch_requested:
+        print('okudp 没有可用的来源地址')
+        return False
+
+    rv_addr = None
+    rv_fam = None
+    if rv_str:
+        rep = _okudp_parse_endpoint(rv_str, 4666)
+        if rep:
+            rv_addr = (rep[0], int(rep[1]))
+            rv_fam = rep[2]
+        else:
+            print('okudp 信令地址无效: %s' % rv_str)
+
     family = socket.AF_INET
-    if not punch_mode:
-        try:
-            infos = socket.getaddrinfo(host, port, 0, socket.SOCK_DGRAM)
-        except OSError as e:
-            print('okudp 解析主机失败: %s' % e)
-            return False
-        pick = None
-        if ':' in str(host):
-            for inf in infos:
-                if inf[0] == socket.AF_INET6:
-                    pick = inf
-                    break
-        if pick is None:
-            for inf in infos:
-                if inf[0] == socket.AF_INET:
-                    pick = inf
-                    break
-        if pick is None:
-            pick = infos[0]
-        family = pick[0]
-        addr = (pick[4][0], int(port))
+    if any(f == socket.AF_INET6 for f in target_fams) or rv_fam == socket.AF_INET6:
+        family = socket.AF_INET6
     sock = socket.socket(family, socket.SOCK_DGRAM)
+    if family == socket.AF_INET6:
+        try:
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        except OSError:
+            pass
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
     except OSError:
@@ -3195,9 +3320,12 @@ def run_okudp(link, out=None, verbose=False, bind=None, timeout=15,
                 bh, _, bp = bs[1:].partition(']')
                 bp = bp.lstrip(':')
                 sock.bind((bh, int(bp or 0), 0, 0))
-            elif ':' in bs and family == socket.AF_INET:
+            elif bs.count(':') == 1:
                 bh, bp = bs.rsplit(':', 1)
-                sock.bind((bh, int(bp)))
+                if family == socket.AF_INET6 and '.' in bh:
+                    sock.bind(('::ffff:' + bh, int(bp or 0), 0, 0))
+                else:
+                    sock.bind((bh, int(bp or 0)))
             else:
                 sock.bind((bs, 0))
         except OSError as e:
@@ -3215,46 +3343,68 @@ def run_okudp(link, out=None, verbose=False, bind=None, timeout=15,
         return '%s:%d' % (a[0], int(a[1]))
 
     def sendpkt(typ, seq, payload=b'', dst=None):
-        target = dst or addr
-        if not target:
+        if not dst:
             return
-        _okudp_send_any(sock, _okudp_pkt(typ, sid, seq, payload), target)
+        _okudp_send_any(sock, _okudp_pkt(typ, sid, seq, payload), dst)
 
     trackers_spec = trackers if trackers is not None else os.environ.get('OKUDP_TRACKERS', '')
     punch_enabled = bool(punch) and str(trackers_spec).lower() != 'off'
-    ack_pl = None
-    err_msg = None
+    peers = {}
     peer_list = []
+    peer_errors = {}
+    ack_meta = None
+    first_ack_t = None
     puncher = None
 
     def add_peer(pa):
-        if not pa:
+        na = _okudp_norm_addr(pa)
+        if not na:
             return
-        pa = (str(pa[0]), int(pa[1]))
-        for oldp in peer_list:
-            if _okudp_same_addr(oldp, pa):
+        if len(peer_list) + len(peers) >= OKUDP_MAX_PEERS:
+            return
+        for old in peer_list:
+            if _okudp_same_addr(old, na):
                 return
-        peer_list.append(pa)
+        peer_list.append(na)
 
-    def handshake(deadline, use_rv=False):
-        nonlocal ack_pl, err_msg, addr
+    def parse_meta(pl):
+        if len(pl) < 18:
+            return None
+        try:
+            size, bs, name_len, nparts = struct.unpack_from('<QIHI', pl, 0)
+        except Exception:
+            return None
+        if bs <= 0 or bs > 1048576 or name_len > len(pl) - 18:
+            return None
+        name = pl[18:18 + name_len].decode('utf-8', 'replace')
+        return {'size': size, 'bs': bs, 'name': name, 'nparts': nparts}
+
+    def handshake_multi(deadline, use_rv=False, targets_mode=True, grace=1.0):
+        nonlocal ack_meta, first_ack_t
         last_lookup = 0.0
         last_hello = 0.0
-        while time.time() < deadline and ack_pl is None and err_msg is None:
+        while time.time() < deadline:
             now = time.time()
             if puncher is not None:
                 puncher.tick(now)
             if use_rv and rv_addr and now - last_lookup >= 2.0:
-                _okudp_send_any(sock, OKR_MAGIC + bytes([OKR_LOOKUP]) + fhash,
-                                rv_addr)
+                _okudp_send_any(sock, OKR_MAGIC + bytes([OKR_LOOKUP]) + fhash, rv_addr)
                 last_lookup = now
             if now - last_hello >= 0.5:
-                targets = list(peer_list)
-                if addr and not use_rv:
-                    targets.append(addr)
-                for t in targets:
+                if targets_mode:
+                    cand = [t for t in targets if t not in peers]
+                else:
+                    cand = [t for t in peer_list if t not in peers]
+                for t in cand:
                     sendpkt(OKUDP_HELLO, 0, fhash, dst=t)
                 last_hello = now
+            if targets_mode and targets:
+                if all(any(_okudp_same_addr(t, p) for p in peers) for t in targets):
+                    break
+                if not peers and len(peer_errors) >= len(targets):
+                    break
+            if peers and first_ack_t is not None and now - first_ack_t >= grace:
+                break
             r, _, _ = _select.select([sock], [], [], 0.05)
             if not r:
                 continue
@@ -3284,6 +3434,7 @@ def run_okudp(link, out=None, verbose=False, bind=None, timeout=15,
                 magic, typ, rsid, seq = OKUDP_HDR.unpack_from(data)
                 if magic != OKUDP_MAGIC:
                     continue
+                na = _okudp_norm_addr(a)
                 if typ == OKUDP_PUNCH:
                     add_peer(a)
                     if verbose:
@@ -3292,42 +3443,58 @@ def run_okudp(link, out=None, verbose=False, bind=None, timeout=15,
                 if rsid != sid:
                     continue
                 if typ == OKUDP_ERROR:
-                    err_msg = data[OKUDP_HDR.size:].decode('utf-8', 'replace')
-                    return
+                    msg = data[OKUDP_HDR.size:].decode('utf-8', 'replace')
+                    if na:
+                        peer_errors[na] = msg
+                    continue
                 if typ == OKUDP_HELLO_ACK:
-                    ack_pl = data[OKUDP_HDR.size:]
-                    addr = (a[0], a[1])
-                    return
+                    meta = parse_meta(data[OKUDP_HDR.size:])
+                    if not meta or not na:
+                        continue
+                    if ack_meta is None:
+                        ack_meta = meta
+                    elif (meta['size'] != ack_meta['size'] or
+                          meta['bs'] != ack_meta['bs'] or
+                          meta['nparts'] != ack_meta['nparts']):
+                        if verbose:
+                            print('  忽略文件信息不一致的节点: %s' % fmt_addr(na))
+                        continue
+                    if not any(_okudp_same_addr(na, p) for p in peers):
+                        if len(peers) >= OKUDP_MAX_PEERS:
+                            continue
+                        peers[na] = {'addr': na, 'meta': meta, 'last_data': time.time()}
+                        if verbose:
+                            print('  握手成功: %s' % fmt_addr(na))
+                    if first_ack_t is None:
+                        first_ack_t = time.time()
 
-    if punch_mode:
-        if rv_addr:
-            print('okudp 打洞连接信令 %s 文件 %s ...' % (fmt_addr(rv_addr), hhex))
-        elif punch_enabled:
-            print('okudp 打洞连接（STUN + UDP tracker）文件 %s ...' % hhex)
-        else:
-            print('okudp 打洞模式需要信令地址（?rv=）或可用 UDP tracker')
-            sock.close()
-            return False
-    else:
-        print('okudp 连接 %s 文件 %s ...' % (fmt_addr(addr), hhex))
+    if targets:
+        print('okudp 连接 %s 文件 %s ...' % (
+            '，'.join(fmt_addr(t) for t in targets), hhex))
         direct_deadline = time.time() + (
             min(float(timeout), 4.0) if (rv_addr or punch_enabled) else float(timeout))
-        handshake(direct_deadline, use_rv=False)
-    if ack_pl is None and err_msg is None and rv_addr and not punch_mode:
-        print('直连未通，转打洞寻址...')
-        addr = None
-    if ack_pl is None and err_msg is None and rv_addr:
-        handshake(time.time() + max(float(timeout), 60.0), use_rv=True)
-    if ack_pl is None and err_msg is None and punch_enabled:
-        if addr is not None:
+        handshake_multi(direct_deadline, use_rv=False, targets_mode=True,
+                        grace=1.0 if len(targets) > 1 else 0.0)
+    if not peers and rv_addr:
+        if targets:
+            print('直连未通，转打洞寻址...')
+        else:
+            print('okudp 打洞连接信令 %s 文件 %s ...' % (fmt_addr(rv_addr), hhex))
+        handshake_multi(time.time() + max(float(timeout), 60.0),
+                        use_rv=True, targets_mode=False, grace=2.0)
+    if not peers and punch_enabled:
+        if targets or rv_addr:
             print('直连未通，转 STUN+tracker 打洞寻址...')
-            addr = None
+        else:
+            print('okudp 打洞连接（STUN + UDP tracker）文件 %s ...' % hhex)
         ih = hashlib.sha1(b'okudp/1:' + fhash).digest()
+
         def _punch_peers(ps):
             for pp in ps:
                 if verbose:
                     print('  打洞候选: %s' % fmt_addr(pp))
                 add_peer(pp)
+
         puncher = OkUdpPuncher(
             sock, [ih], trackers=trackers_spec, interval=3.0,
             on_peers=_punch_peers,
@@ -3335,30 +3502,36 @@ def run_okudp(link, out=None, verbose=False, bind=None, timeout=15,
         if not puncher.trackers:
             print('okudp 没有可用的打洞 UDP tracker')
         else:
-            handshake(time.time() + max(float(timeout), 60.0))
-    if err_msg is not None:
-        print('okudp 对端拒绝: %s' % err_msg)
-        sock.close()
-        return False
-    if ack_pl is None:
-        if punch_mode or puncher is not None:
-            print('okudp 打洞握手超时（STUN/tracker 寻址未打通）')
+            handshake_multi(time.time() + max(float(timeout), 60.0),
+                            targets_mode=False, grace=2.0)
+    if not peers:
+        if peer_errors:
+            print('okudp 对端拒绝: %s' % next(iter(peer_errors.values())))
+        elif not targets and not rv_addr and not punch_enabled:
+            print('okudp 打洞模式需要信令地址（?rv=）或可用 UDP tracker')
         else:
-            print('okudp 握手超时: %s 无响应' % fmt_addr(addr or rv_addr))
+            fallback_addr = targets[0] if targets else rv_addr
+            if fallback_addr is None and peer_list:
+                fallback_addr = peer_list[0]
+            print('okudp 握手超时: %s 无响应' % fmt_addr(fallback_addr))
         sock.close()
         return False
-    if len(ack_pl) < 18:
-        print('okudp 握手应答异常')
-        sock.close()
-        return False
-    size, bs, name_len, nparts = struct.unpack_from('<QIHI', ack_pl, 0)
-    name = ack_pl[18:18 + name_len].decode('utf-8', 'replace') or urlname or 'download.bin'
+    if ack_meta is None:
+        ack_meta = next(iter(peers.values()))['meta']
+    size, bs, nparts = ack_meta['size'], ack_meta['bs'], ack_meta['nparts']
+    name = ack_meta['name'] or urlname or 'download.bin'
     path = os.path.join(out, name) if out and os.path.isdir(out) else (out or name)
     nblocks = (size + bs - 1) // bs if size else 0
-    print('okudp 文件: %s  %d 字节  %s  块大小 %d  对端 %s' % (
-        name, size, hhex, bs, fmt_addr(addr)))
+    node_list = list(peers.keys())
+    if len(node_list) > 1:
+        print('okudp 文件: %s  %d 字节  %s  块大小 %d  节点 %d 个 (%s)' % (
+            name, size, hhex, bs, len(node_list),
+            ', '.join(fmt_addr(p) for p in node_list)))
+    else:
+        print('okudp 文件: %s  %d 字节  %s  块大小 %d  对端 %s' % (
+            name, size, hhex, bs, fmt_addr(node_list[0])))
 
-    # 拉分片 hash（每包 64 个，停等+重试）
+    # 拉分片 hash：向所有节点轮流请求，任一节点答复即收
     chunks = (nparts + OKUDP_HASH_CHUNK - 1) // OKUDP_HASH_CHUNK
     hash_chunks = {}
     pending = set(range(chunks))
@@ -3368,8 +3541,13 @@ def run_okudp(link, out=None, verbose=False, bind=None, timeout=15,
         now = time.time()
         if now - last_req >= 1.2:
             for i in sorted(pending):
-                sendpkt(OKUDP_HASH_REQ, i)
+                for pa in list(peers.keys()):
+                    sendpkt(OKUDP_HASH_REQ, i, dst=pa)
             last_req = now
+        if not peers:
+            print('okudp 所有节点均不可用')
+            sock.close()
+            return False
         r, _, _ = _select.select([sock], [], [], 0.05)
         if not r:
             continue
@@ -3378,7 +3556,8 @@ def run_okudp(link, out=None, verbose=False, bind=None, timeout=15,
                 data, a = sock.recvfrom(65535)
             except (BlockingIOError, OSError):
                 break
-            if not _okudp_same_addr(a, addr) or len(data) < OKUDP_HDR.size:
+            na = _okudp_norm_addr(a)
+            if not na or na not in peers or len(data) < OKUDP_HDR.size:
                 continue
             magic, typ, rsid, seq = OKUDP_HDR.unpack_from(data)
             if magic != OKUDP_MAGIC or rsid != sid:
@@ -3387,10 +3566,10 @@ def run_okudp(link, out=None, verbose=False, bind=None, timeout=15,
                 hash_chunks[seq] = data[OKUDP_HDR.size:]
                 pending.discard(seq)
             elif typ == OKUDP_ERROR:
-                print('okudp 对端错误: %s' %
-                      data[OKUDP_HDR.size:].decode('utf-8', 'replace'))
-                sock.close()
-                return False
+                msg = data[OKUDP_HDR.size:].decode('utf-8', 'replace')
+                if verbose:
+                    print('okudp 节点 %s 错误: %s' % (fmt_addr(na), msg))
+                peers.pop(na, None)
     if pending:
         print('okudp 获取分片哈希超时')
         sock.close()
@@ -3442,9 +3621,16 @@ def run_okudp(link, out=None, verbose=False, bind=None, timeout=15,
     t_dl = time.time()
     try:
         if runs:
-            def send_req():
-                # 只请求当前仍缺的块，避免重发 REQ 时让服务端把已下载部分从头重传；
-                # 区间多时拆成多个不超过 OKUDP_REQ_CHUNK 的小包，避免超过覆盖网 MTU 被丢
+            active_peers = list(peers.keys())
+            peer_state = {}
+            for pa in active_peers:
+                peer_state[pa] = {
+                    'addr': pa, 'last_data': time.time(), 'last_req': 0.0,
+                    'bytes': 0, 'blocks': 0, 'assigned': [], 'err': '',
+                }
+            dropped = set()
+
+            def current_missing_runs():
                 rr = []
                 i = 0
                 while i < nblocks:
@@ -3455,30 +3641,145 @@ def run_okudp(link, out=None, verbose=False, bind=None, timeout=15,
                     while i < nblocks and not have[i]:
                         i += 1
                     rr.append((st, i - st))
-                if not rr:
+                return rr
+
+            def filter_missing(rr):
+                out = []
+                for st, cnt in rr:
+                    i = st
+                    end = st + cnt
+                    while i < end:
+                        if have[i]:
+                            i += 1
+                            continue
+                        s0 = i
+                        while i < end and not have[i]:
+                            i += 1
+                        out.append((s0, i - s0))
+                return out
+
+            def partition_runs(rr, n):
+                if n <= 0 or not rr:
+                    return [[] for _ in range(max(0, n))]
+                total = sum(c for _, c in rr)
+                qb, rem = divmod(total, n)
+                quotas = [qb + (1 if i < rem else 0) for i in range(n)]
+                out = [[] for _ in range(n)]
+                pi = 0
+                left = quotas[0]
+                for st, cnt in rr:
+                    cur = st
+                    while cnt > 0:
+                        while pi < n and left == 0:
+                            pi += 1
+                            if pi < n:
+                                left = quotas[pi]
+                        if pi >= n:
+                            break
+                        take = min(cnt, left)
+                        out[pi].append((cur, take))
+                        cur += take
+                        cnt -= take
+                        left -= take
+                return out
+
+            def send_req_to(pa, rr):
+                rr2 = filter_missing(rr)
+                if pa not in peer_state:
                     return
-                total = len(rr)
+                peer_state[pa]['assigned'] = rr2
+                if not rr2:
+                    return
+                total = len(rr2)
+                if verbose:
+                    print('  [okudp] REQ %s %d 区间/%d 块' % (
+                        fmt_addr(pa), total, sum(c for _s, c in rr2)))
                 for ci in range(0, total, OKUDP_REQ_CHUNK):
-                    chunk = rr[ci:ci + OKUDP_REQ_CHUNK]
+                    chunk = rr2[ci:ci + OKUDP_REQ_CHUNK]
                     pl = struct.pack('<IHH', total, ci // OKUDP_REQ_CHUNK,
                                      len(chunk)) + b''.join(
                         struct.pack('<II', st, c) for st, c in chunk)
-                    sendpkt(OKUDP_REQ, 0, pl)
+                    sendpkt(OKUDP_REQ, 0, pl, dst=pa)
+                peer_state[pa]['last_req'] = time.time()
 
-            send_req()
-            req_t = last_data = last_ack = last_print = time.time()
+            def reassign_all():
+                alive_now = [pa for pa in active_peers if pa not in dropped]
+                rr = current_missing_runs()
+                if not rr or not alive_now:
+                    for pa in alive_now:
+                        peer_state[pa]['assigned'] = []
+                    return
+                parts = partition_runs(rr, len(alive_now))
+                if verbose:
+                    print('  [okudp] 重分配剩余 %d 块给 %d 节点' % (
+                        sum(c for _s, c in rr), len(alive_now)))
+                now = time.time()
+                for pa, pr in zip(alive_now, parts):
+                    peer_state[pa]['last_data'] = now
+                    send_req_to(pa, pr)
+
+            def send_acks():
+                for pa in active_peers:
+                    if pa in dropped:
+                        continue
+                    assigned = peer_state[pa]['assigned']
+                    pbase = None
+                    for st, cnt in assigned:
+                        i = st
+                        end = st + cnt
+                        while i < end and have[i]:
+                            i += 1
+                        if i < end:
+                            pbase = i
+                            break
+                    if pbase is None:
+                        pbase = nblocks
+                    bm = bytearray(OKUDP_ACK_BYTES)
+                    lim = min(nblocks, pbase + OKUDP_ACK_BITS)
+                    for bk in range(pbase, lim):
+                        if have[bk]:
+                            i = bk - pbase
+                            bm[i >> 3] |= 1 << (i & 7)
+                    sendpkt(OKUDP_ACK, pbase, bytes(bm), dst=pa)
+
+            reassign_all()
+            last_data_global = last_ack = last_print = time.time()
+            last_stall_check = 0.0
             new_blocks = 0
-            base = 0
-            while base < nblocks and have[base]:
-                base += 1
             while recvd < nblocks:
                 now = time.time()
-                if now - last_data > 30:
+                if now - last_data_global > 30:
                     print('okudp 接收超时（已收 %.1f%%）' % (100.0 * recvd / nblocks))
                     return False
-                if now - last_data > 3 and now - req_t > 3:
-                    send_req()
-                    req_t = now
+                if now - last_stall_check >= 0.5:
+                    last_stall_check = now
+                    alive_now = [pa for pa in active_peers if pa not in dropped]
+                    need_reassign = False
+                    idle_present = False
+                    missing_total = nblocks - recvd
+                    for pa in alive_now:
+                        st = peer_state[pa]
+                        rem = filter_missing(st['assigned'])
+                        st['assigned'] = rem
+                        if not rem:
+                            if missing_total >= len(alive_now):
+                                idle_present = True
+                            continue
+                        if now - st['last_data'] > 10.0:
+                            dropped.add(pa)
+                            st['err'] = st['err'] or '超时'
+                            print('okudp 节点 %s 超时，重分配剩余块' % fmt_addr(pa))
+                            need_reassign = True
+                        elif now - st['last_data'] > 3.0 and now - st['last_req'] > 3.0:
+                            send_req_to(pa, rem)
+                    if need_reassign:
+                        if not any(pa not in dropped for pa in active_peers):
+                            print('okudp 所有节点均超时（已收 %.1f%%）' %
+                                  (100.0 * recvd / nblocks))
+                            return False
+                        reassign_all()
+                    elif idle_present:
+                        reassign_all()
                 r, _, _ = _select.select([sock], [], [], 0.02)
                 if r:
                     while True:
@@ -3486,11 +3787,15 @@ def run_okudp(link, out=None, verbose=False, bind=None, timeout=15,
                             data, a = sock.recvfrom(65535)
                         except (BlockingIOError, OSError):
                             break
-                        if not _okudp_same_addr(a, addr) or len(data) < OKUDP_HDR.size:
+                        na = _okudp_norm_addr(a)
+                        if not na or na not in peer_state or na in dropped:
+                            continue
+                        if len(data) < OKUDP_HDR.size:
                             continue
                         magic, typ, rsid, seq = OKUDP_HDR.unpack_from(data)
                         if magic != OKUDP_MAGIC or rsid != sid:
                             continue
+                        st = peer_state[na]
                         if typ == OKUDP_DATA:
                             blk = seq
                             if blk >= nblocks:
@@ -3500,43 +3805,64 @@ def run_okudp(link, out=None, verbose=False, bind=None, timeout=15,
                             payload = data[OKUDP_HDR.size:]
                             if len(payload) != want:
                                 continue
-                            last_data = time.time()
+                            now2 = time.time()
+                            st['last_data'] = now2
+                            last_data_global = now2
                             if not have[blk]:
                                 os.pwrite(fd, payload, off)
                                 have[blk] = 1
                                 recvd += 1
                                 new_blocks += 1
+                                st['bytes'] += want
+                                st['blocks'] += 1
                         elif typ == OKUDP_ERROR:
-                            print('okudp 对端错误: %s' %
-                                  data[OKUDP_HDR.size:].decode('utf-8', 'replace'))
-                            return False
+                            msg = data[OKUDP_HDR.size:].decode('utf-8', 'replace')
+                            print('okudp 节点 %s 错误: %s' % (fmt_addr(na), msg))
+                            dropped.add(na)
+                            st['err'] = msg
+                            if not any(pa not in dropped for pa in active_peers):
+                                print('okudp 所有节点均不可用')
+                                return False
+                            reassign_all()
                 now = time.time()
                 if ((new_blocks and (new_blocks >= 128 or now - last_ack >= 0.1))
                         or now - last_ack >= 0.5):
-                    while base < nblocks and have[base]:
-                        base += 1
-                    bm = bytearray(OKUDP_ACK_BYTES)
-                    lim = min(nblocks, base + OKUDP_ACK_BITS)
-                    for bk in range(base, lim):
-                        if have[bk]:
-                            i = bk - base
-                            bm[i >> 3] |= 1 << (i & 7)
-                    sendpkt(OKUDP_ACK, base, bytes(bm))
+                    send_acks()
                     last_ack = now
                     new_blocks = 0
                 if now - last_print >= 2:
                     last_print = now
-                    print('  %.1f%%  %.0f KB  %.0f KB/s' % (
+                    extra = ''
+                    if len(active_peers) > 1:
+                        extra = '  节点 %d/%d' % (
+                            len([pa for pa in active_peers
+                                 if pa not in dropped and peer_state[pa]['blocks'] > 0]),
+                            len(active_peers))
+                    print('  %.1f%%  %.0f KB  %.0f KB/s%s' % (
                         100.0 * recvd / max(1, nblocks), recvd * bs / 1024.0,
-                        (recvd - already) * bs / 1024.0 / max(0.1, now - t_dl)))
+                        (recvd - already) * bs / 1024.0 / max(0.1, now - t_dl),
+                        extra))
             for _ in range(3):
-                sendpkt(OKUDP_ACK, nblocks, bytes(OKUDP_ACK_BYTES))
-                sendpkt(OKUDP_DONE, 0)
-                time.sleep(0.05)
+                for pa in active_peers:
+                    if pa in dropped:
+                        continue
+                    sendpkt(OKUDP_ACK, nblocks, bytes(OKUDP_ACK_BYTES), dst=pa)
+                    sendpkt(OKUDP_DONE, 0, dst=pa)
+                time.sleep(0.03)
+            if len(active_peers) > 1:
+                desc = []
+                for pa in active_peers:
+                    st = peer_state[pa]
+                    tag = '（已断开）' if pa in dropped else ''
+                    desc.append('%s %.1f MB/%d 块%s' % (
+                        fmt_addr(pa), st['bytes'] / 1048576.0, st['blocks'], tag))
+                print('  OKUDP 节点分布: ' + '，'.join(desc))
         else:
+            all_peers = list(peers.keys())
             for _ in range(3):
-                sendpkt(OKUDP_DONE, 0)
-                time.sleep(0.05)
+                for pa in all_peers:
+                    sendpkt(OKUDP_DONE, 0, dst=pa)
+                time.sleep(0.03)
     finally:
         os.close(fd)
         sock.close()
@@ -3565,7 +3891,6 @@ def run_okudp(link, out=None, verbose=False, bind=None, timeout=15,
         print('完成: %s (%d 字节) 分片 MD4 校验通过  %.0f KB/s' % (
             path, size, size / 1024.0 / max(1.0, time.time() - t_dl)))
     return True
-
 
 def ed2k_scan_share(root, verbose=False):
     """递归扫描目录，返回可共享的本地文件路径。"""
@@ -5723,13 +6048,12 @@ class BTClient(object):
             if parent:
                 os.makedirs(parent, exist_ok=True)
             key = okudp_bt_key(self.infohash, rel).hex()
-            olink = 'okudp://%s@%s/%s' % (
-                key, src, urllib.parse.quote(os.path.basename(rel) or 'file'))
+            olink = _okudp_make_link(key, os.path.basename(rel) or 'file', src)
             print('  OKUDP 拉取 %s (%d 字节)' % (rel, flen))
             if not run_okudp(olink, out=target, verbose=self.verbose,
                              timeout=30, rendezvous=self.okudp_rv,
                              trackers=self.okudp_trackers,
-                             punch=True, verify_hash=False):
+                             punch=True, verify_hash=False, sources=src):
                 raise BTError('OKUDP 拉取失败: %s' % rel)
 
     def download(self):
@@ -6034,7 +6358,7 @@ def main():
                     default=os.environ.get('OKUDP_VIA', '') in ('1', 'yes', 'true'),
                     help='BT/电驴文件数据改走 OKUDP/1 传输（默认 punch 打洞寻址，可用 --okudp-source 指定主机）')
     ap.add_argument('--okudp-source', default=os.environ.get('OKUDP_SOURCE', ''),
-                    help='BT/电驴经 OKUDP 传输时的目标主机，默认 punch（打洞）；可写 host:port 或 [IPv6]:port')
+                    help='OKUDP 目标主机，默认 punch（打洞）；可逗号分隔多节点 host:port,[IPv6]:port，多节点并行下载')
     ap.add_argument('--no-kad', action='store_true', help='禁用 eMule KAD UDP 发现')
     ap.add_argument('--ed2k-share-dir', help='扫描并共享该目录，同时把完成的电驴文件放入该目录')
     ap.add_argument('--ed2k-port', type=int, default=4662, help='电驴 TCP 回传端口，默认 4662')
@@ -6057,7 +6381,8 @@ def main():
                                       bind=args.okudp_bind,
                                       rendezvous=args.okudp_rv or None,
                                       trackers=args.okudp_trackers,
-                                      punch=not args.no_okudp_punch) else 1
+                                      punch=not args.no_okudp_punch,
+                                      sources=args.okudp_source or None) else 1
             if is_ed2k(args.download):
                 srv = None
                 if args.ed2k_servers:

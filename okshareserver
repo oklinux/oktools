@@ -24,7 +24,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-VERSION = '0.1.22'
+VERSION = '0.1.23'
 
 # ---------------- ED2K / eMule ----------------
 ED2K_TSIZE = 9728000
@@ -2510,14 +2510,15 @@ class OkUdpShareServer:
                         runs_in.append((st, en))
                 if total <= 0 or total > 65535:
                     return
+                need_chunks = (total + OKUDP_REQ_CHUNK - 1) // OKUDP_REQ_CHUNK
                 if cidx == 0 and 0 not in sess['req_got']:
                     sess['req_got'] = {}
                     sess['req_total'] = total
-                if sess['req_total'] == total and cidx < total:
+                if sess['req_total'] == total and cidx < need_chunks:
                     sess['req_got'][cidx] = runs_in
-                    if len(sess['req_got']) >= total:
+                    if len(sess['req_got']) >= need_chunks:
                         runs = []
-                        for i in range(total):
+                        for i in range(need_chunks):
                             runs.extend(sess['req_got'].get(i, []))
                         sess['req_got'] = {}
                         sess['req_total'] = None
