@@ -10,6 +10,8 @@
 # 默认 --backend auto：qt -> pyqt -> gtk -> http 依次探测，用第一个可用的。
 
 import argparse
+
+VERSION = '0.4.7'
 import base64
 import glob
 import hashlib
@@ -6310,6 +6312,7 @@ def main():
         import signal
         faulthandler.register(signal.SIGUSR1, all_threads=True)
     ap = argparse.ArgumentParser(description='SSH 下的轻量网页工具（Qt/PyQt/GTK/HTTP 自动选择）')
+    ap.add_argument('-V', '--version', action='version', version='okwebview ' + VERSION)
     ap.add_argument('url', nargs='?')
     ap.add_argument('-c', '--cookies', help='Cookie 文件路径')
     ap.add_argument('-k', '--insecure', action='store_true', help='跳过 HTTPS 证书校验')

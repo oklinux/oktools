@@ -4,7 +4,7 @@
 set -e
 REPO=$(cd "$(dirname "$0")/../../.." && pwd)
 cd "$REPO"
-VER=${1:-0.8.2}
+VER=${1:-$(sed -n 's/.*OKRP_VERSION "\([0-9.]*\)".*/\1/p' src/okrp/include/okrp.h)}
 ARCH=${ARCH:-all}
 command -v dpkg-deb >/dev/null || { echo "缺少 dpkg-deb" >&2; exit 1; }
 

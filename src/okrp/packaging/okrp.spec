@@ -1,6 +1,6 @@
 # rpmbuild -ba src/okrp/packaging/okrp.spec
 Name:           okrp
-Version:        0.8.2
+Version:        0.9.42
 Release:        1%{?dist}
 Summary:        隧道与反向代理安装包（源码内嵌，现场编译）
 License:        MIT
