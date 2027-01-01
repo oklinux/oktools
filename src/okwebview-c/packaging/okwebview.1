@@ -1,0 +1,52 @@
+.TH OKWEBVIEW 1 "2027-01-02" "okwebview 0.5.0" "User Commands"
+.SH NAME
+okwebview \- WebKit/Qt/GTK/HTTP 浏览与交互工具（C 实现）
+.SH SYNOPSIS
+.B okwebview
+.RI [ options ]
+.RI [ url ]
+.SH DESCRIPTION
+okwebview 是 C 重写的浏览与交互工具，替代 Python 版单文件实现。渲染后端按
+.B qt
+（Qt5 + QtWebKitWidgets，按需编译 C++ 宿主）、
+.B gtk
+（WebKitGTK，构建时有头文件才编入）、
+.B http
+（纯 HTTP 抓取 + HTML 解析）顺序选择，可用
+.B \-b
+指定。
+.PP
+下载能力已拆到独立可执行文件
+.BR okget (1)；
+.B \-d
+与交互模式下的
+.B d
+命令都通过 fork+exec 调用它，不再内建下载器。
+.PP
+安装路径：/usr/bin/okwebview；对照表与已知边界见：
+.I /usr/share/doc/okwebview/PARITY.md
+.SH OPTIONS
+.TP
+.B \-V, \-\-version
+打印版本号。
+.TP
+.B \-b, \-\-backend \fIauto|qt|pyqt|gtk|http\fR
+选择渲染后端；auto 按 qt → gtk → http 探测。
+.TP
+.B \-\-list\-backends
+列出各后端可用性。
+.TP
+.B \-c, \-\-cookies \fIfile\fR
+Netscape 格式 cookie 文件（读写）。
+.TP
+.B \-k, \-\-insecure
+跳过 TLS 证书校验。
+.TP
+.B \-d, \-\-download \fIurl\fR
+调用 okget 下载。
+.TP
+.B \-o \fIfile\fR, \-t \fIn\fR
+下载输出文件名与线程数（转交 okget）。
+.SH SEE ALSO
+.BR okget (1),
+.BR curl (1)

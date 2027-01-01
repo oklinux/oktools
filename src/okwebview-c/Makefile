@@ -3,7 +3,17 @@ CC      ?= gcc
 CFLAGS  ?= -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter
 CPPFLAGS += -Iinclude -D_GNU_SOURCE
 LDFLAGS ?=
+
+# OpenSSL 探测：有头文件和库才启用 TLS，否则 HTTPS 退化为不可用（构建时明确提示）
+HAVE_OPENSSL := $(shell printf '#include <openssl/ssl.h>\nint main(void){return 0;}\n' | \
+                 $(CC) -x c - -o /dev/null -lssl -lcrypto >/dev/null 2>&1 && echo 1)
+ifeq ($(HAVE_OPENSSL),1)
+CPPFLAGS += -DHAVE_OPENSSL
 LIBS     = -lssl -lcrypto -lpthread
+else
+$(warning 未找到 OpenSSL 开发包，HTTPS 将不可用)
+LIBS     = -lpthread
+endif
 
 SRC_COMMON = src/util.c src/http.c src/page.c src/cookies.c
 SRC_VIEW   = src/view.c src/qt_backend.c src/gtk_backend.c
@@ -39,8 +49,9 @@ $(OBJ_PROTO): include/okbencode.h
 clean:
 	rm -f $(OBJ_COMMON) $(OBJ_PROTO) src/view.o src/get.o src/qt_backend.o src/gtk_backend.o $(BIN)
 
+PREFIX ?= /usr/local
 install: all
-	install -D -m 755 okwebview $(DESTDIR)/usr/bin/okwebview
-	install -D -m 755 okget $(DESTDIR)/usr/bin/okget
+	install -D -m 755 okwebview $(DESTDIR)$(PREFIX)/bin/okwebview
+	install -D -m 755 okget $(DESTDIR)$(PREFIX)/bin/okget
 
 .PHONY: all clean install

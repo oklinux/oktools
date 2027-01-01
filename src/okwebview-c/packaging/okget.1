@@ -1,0 +1,53 @@
+.TH OKGET 1 "2027-01-02" "okget 0.5.0" "User Commands"
+.SH NAME
+okget \- 多协议下载器（HTTP(S)/BT/eD2K/OKUDP，C 实现）
+.SH SYNOPSIS
+.B okget
+.RI [ options ]
+.I url
+.SH DESCRIPTION
+okget 是从 okwebview 拆出的独立下载器，支持 HTTP(S) 分段多线程与断点续传、
+BitTorrent（.torrent 与 magnet，含 tracker/LSD/DHT/uTP/webseed 与做种）、eD2K
+（server.met 取源、分片 MD4 校验）、OKUDP（直连、打洞、多节点分块）。
+.PP
+带
+.B \-\-ed2k\-share
+时不需 URL，直接作为 eD2K 共享服务运行。
+.PP
+安装路径：/usr/bin/okget；协议细节与已知边界见：
+.I /usr/share/doc/okwebview/PARITY.md
+.SH OPTIONS
+.TP
+.B \-V, \-\-version
+打印版本号。
+.TP
+.B \-o \fIfile\fR
+保存文件名（默认按 URL 推断）。
+.TP
+.B \-t \fIn\fR
+HTTP 下载线程数，默认 4。
+.TP
+.B \-r, \-\-no\-resume
+断点续传（默认开）/ 关闭。
+.TP
+.B \-\-retries \fIn\fR
+失败重试次数，默认 3。
+.TP
+.B \-u \fIuser:pass\fR
+HTTP Basic 认证。
+.TP
+.B \-\-bt\-peer \fIip:port\fR
+追加 BT peer；\fB\-\-no\-dht\fR / \fB\-\-no\-utp\fR / \fB\-\-use\-utp\fR 控制发现与传输；
+\fB\-\-bt\-seed \fI秒\fR 完成后做种。
+.TP
+.B \-\-ed2k\-peer \fIip:port\fR, \-\-ed2k\-servers \fIfile\fR
+eD2K 源与服务器列表。
+.TP
+.B \-\-ed2k\-share \fIdir\fR, \-\-ed2k\-share\-port \fIport\fR
+作为 eD2K 共享服务发布目录。
+.TP
+.B \-\-okudp\-rv \fIaddr\fR, \-\-okudp\-trackers \fIurls\fR, \-\-no\-punch
+OKUDP 打洞与信令参数。
+.SH SEE ALSO
+.BR okwebview (1),
+.BR aria2c (1)

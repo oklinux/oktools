@@ -62,8 +62,8 @@ static void *part_thread(void *arg) {
   ho.timeout_ms = 30000;
 
   long long pos = p->from;
-  int attempt = 0;
-  while (pos < p->to && attempt <= (o->retries > 0 ? o->retries : 3)) {
+  int attempt = 0, opened = 0;
+  while ((p->to < 0 || pos < p->to) && attempt <= (o->retries > 0 ? o->retries : 3)) {
     http_conn c;
     if (http_conn_open(p->url, pos, p->to - 1, &ho, &c) != 0) {
       attempt++;
@@ -71,15 +71,17 @@ static void *part_thread(void *arg) {
       continue;
     }
     if (c.status != 206 && c.status != 200) {
+      vlog("HTTP 状态 %d，放弃该分片", c.status);
       http_conn_close(&c);
       attempt++;
       continue;
     }
+    opened = 1;
     char buf[256 * 1024];
     int bad = 0;
-    while (pos < p->to) {
-      long long want = p->to - pos;
-      if (want > (long long)sizeof(buf)) want = (long long)sizeof(buf);
+    while (p->to < 0 || pos < p->to) {
+      long long want = (long long)sizeof(buf);
+      if (p->to >= 0 && want > p->to - pos) want = p->to - pos;
       long long r = http_conn_read(&c, buf, (size_t)want);
       if (r <= 0) { bad = 1; break; }
       ssize_t w = pwrite(p->fd, buf, (size_t)r, pos);
@@ -91,7 +93,8 @@ static void *part_thread(void *arg) {
     if (!bad) break;
     attempt++;
   }
-  if (pos < p->to) p->failed = 1;
+  if (p->to >= 0 && pos < p->to) p->failed = 1;
+  if (!opened && p->done == 0) p->failed = 1;   /* 一次都没打开成功：不能报完成 */
   return NULL;
 }
 
@@ -172,8 +175,9 @@ int dl_http_run(const dl_opts *o) {
     parts[i].o = o;
     parts[i].url = o->url;
     parts[i].fd = fd;
-    parts[i].from = chunk * i;
-    parts[i].to = (i == nthreads - 1) ? (total > 0 ? total : 0) : chunk * (i + 1);
+    parts[i].from = total > 0 ? chunk * i : 0;
+    if (total > 0) parts[i].to = (i == nthreads - 1) ? total : chunk * (i + 1);
+    else parts[i].to = -1;   /* 长度未知（chunked / 无 Content-Length）：读到 EOF */
   }
   double t0 = now_mono();
   for (int i = 0; i < nthreads; i++) pthread_create(&th[i], NULL, part_thread, &parts[i]);
@@ -186,6 +190,11 @@ int dl_http_run(const dl_opts *o) {
   if (failed) {
     logmsg("下载失败: 分片未能全部完成");
     return -1;
+  }
+  if (total <= 0) {
+    long long got = 0;
+    for (int i = 0; i < nthreads; i++) got += parts[i].done;
+    total = got;
   }
   logmsg("下载完成: %s（%s）", name, human_size(total));
   return 0;

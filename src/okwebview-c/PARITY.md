@@ -80,3 +80,10 @@ cd src/okwebview-c && make -j4     # 产出 ./okwebview 与 ./okget
 make install DESTDIR=/            # 安装到 /usr/bin
 ```
 依赖：`-lssl -lcrypto -lpthread`（OpenSSL 可用时启用 TLS）。
+
+## 2026-01 修正记录（HTTP 传输层）
+
+- **TLS 曾被静默编译掉**：Makefile 原来没有 `-DHAVE_OPENSSL`，`http.c` 的 TLS 分支整体被 `#ifdef` 掉，HTTPS 实际不可用且无任何提示。现在 Makefile 用一段试探编译探测 OpenSSL，命中才加 `-DHAVE_OPENSSL -lssl -lcrypto`，否则 `$(warning)`。
+- **chunked / 无 Content-Length 下载 0 字节**：`http_conn` 新增 `Transfer-Encoding: chunked` 解析与流式解码状态机（`chunk_left/chunk_done/chunk_crlf`，`conn_read_chunked`：hex 长度行、块数据、块后 CRLF、0 块结束）；`okget` 在长度未知时把分段终点设成“读到 EOF”，完成字节数用实际写入量统计。
+- **非 2xx 不再假报完成**：分片连接一次都没打开成功时置失败，HTTP 403/404 这类响应会明确报“下载失败”，而不是“下载完成（0 B）”。
+- 实测：`https://example.com/`（chunked）577 B 与 curl 逐字节一致；`https://ftp.gnu.org/gnu/bash/bash-5.2.tar.gz` 10,950,833 B 与 curl 逐字节一致；`https://mirrors.aliyun.com/ubuntu/ls-lR.gz` 41,140,220 B 且 `gzip -t` 通过。

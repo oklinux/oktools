@@ -395,6 +395,8 @@ int http_conn_open(const char *url, long long range_from, long long range_to,
   }
   const char *ar = hdr_get(&hdrs, "Accept-Ranges");
   if (ar && !strcasecmp(ar, "bytes")) c->ranges = 1;
+  const char *te = hdr_get(&hdrs, "Transfer-Encoding");
+  if (te && strcasestr(te, "chunked")) c->chunked = 1;
   strb_free(&hdrs);
   c->fd = io.fd;
   c->ssl_holder = NULL;
@@ -409,7 +411,75 @@ int http_conn_open(const char *url, long long range_from, long long range_to,
   return 0;
 }
 
+/* 把 prefix 缓冲补到至少 need 字节；返回 0 表示对端已关闭 */
+static int conn_fill(http_conn *c, size_t need) {
+  if (c->prefix.len >= need) return 1;
+  io_t io;
+  memset(&io, 0, sizeof(io));
+  io.fd = c->fd;
+#ifdef HAVE_OPENSSL
+  io.ssl = c->ssl_holder;
+#endif
+  while (c->prefix.len < need) {
+    char tmp[16384];
+    long long r = io_read_raw(&io, tmp, sizeof(tmp));
+    if (r <= 0) return 0;
+    strb_add(&c->prefix, tmp, (size_t)r);
+  }
+  return 1;
+}
+
+static void conn_consume(http_conn *c, size_t n) {
+  if (n >= c->prefix.len) { c->prefix.len = 0; if (c->prefix.p) c->prefix.p[0] = 0; return; }
+  memmove(c->prefix.p, c->prefix.p + n, c->prefix.len - n);
+  c->prefix.len -= n;
+  c->prefix.p[c->prefix.len] = 0;
+}
+
+/* chunked 流式解码：返回解出的字节数，0 表示正文结束，-1 出错 */
+static long long conn_read_chunked(http_conn *c, void *buf, size_t n) {
+  for (;;) {
+    if (c->chunk_crlf) {
+      if (!conn_fill(c, 2)) return -1;
+      if (c->prefix.p[0] == '\r' && c->prefix.p[1] == '\n') conn_consume(c, 2);
+      c->chunk_crlf = 0;
+    }
+    if (c->chunk_left > 0) {
+      if (!conn_fill(c, 1)) return -1;
+      size_t take = c->prefix.len < n ? c->prefix.len : n;
+      if ((long long)take > c->chunk_left) take = (size_t)c->chunk_left;
+      memcpy(buf, c->prefix.p, take);
+      conn_consume(c, take);
+      c->chunk_left -= (long long)take;
+      if (c->chunk_left == 0) c->chunk_crlf = 1;
+      return (long long)take;
+    }
+    if (c->chunk_done) return 0;
+    /* 读 chunk 长度行（hex，到 CRLF） */
+    size_t i = 0;
+    for (;;) {
+      if (i + 1 < c->prefix.len && c->prefix.p[i] == '\r' && c->prefix.p[i + 1] == '\n') break;
+      if (i + 1 >= c->prefix.len && !conn_fill(c, i + 2)) return -1;
+      if (i > 40) return -1;
+      if (i + 1 < c->prefix.len && c->prefix.p[i] == '\r' && c->prefix.p[i + 1] == '\n') break;
+      i++;
+    }
+    char line[64];
+    size_t ll = i < sizeof(line) - 1 ? i : sizeof(line) - 1;
+    memcpy(line, c->prefix.p, ll);
+    line[ll] = 0;
+    long long sz = strtoll(line, NULL, 16);
+    conn_consume(c, i + 2);
+    if (sz <= 0) {
+      c->chunk_done = 1;
+      return 0;
+    }
+    c->chunk_left = sz;
+  }
+}
+
 long long http_conn_read(http_conn *c, void *buf, size_t n) {
+  if (c->chunked) return conn_read_chunked(c, buf, n);
   if (c->prefix.len) {
     size_t take = c->prefix.len < n ? c->prefix.len : n;
     memcpy(buf, c->prefix.p, take);

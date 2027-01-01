@@ -6,8 +6,8 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#define OKWEBVIEW_VERSION "0.5.0-c1"
-#define OKGET_VERSION      "0.5.0-c1"
+#define OKWEBVIEW_VERSION "0.5.0"
+#define OKGET_VERSION      "0.5.0"
 
 /* ---------------- 基础工具 ---------------- */
 typedef struct { char *p; size_t len, cap; } strb;
@@ -94,6 +94,10 @@ typedef struct {
   long long length;      /* Content-Length，未知为 -1 */
   int ranges;            /* 是否支持 Range */
   char etag[128];
+  int chunked;           /* Transfer-Encoding: chunked */
+  long long chunk_left;  /* 当前 chunk 剩余字节 */
+  int chunk_done;        /* 末块（0 长度）已到 */
+  int chunk_crlf;        /* 下一轮先吞掉 chunk 数据后的 CRLF */
   strb prefix;           /* 已读出的应答体（TLS/缓冲需要） */
 } http_conn;
 
