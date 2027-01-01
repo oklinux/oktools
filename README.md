@@ -59,7 +59,7 @@ packaging/
 | okautorun | bash | 通用开机自启：执行 `/etc/okautorun` 中的命令 |
 | okgit | bash | 一键提交并推送，带凭据缓存 |
 | okwebview | python3 | SSH 下查看网页/登录：qt、pyqt、gtk、http 四后端自动选择 |
-| okshareserver | python3 | BT/DHT/eD2K/KAD 长期共享做种服务：扫描 `/Home/upload`，生成种子与电驴链接 |
+| okshareserver | C | BT/DHT/eD2K/KAD/OKUDP/μTP 长期共享做种服务：扫描 `/Home/upload`，生成种子与电驴链接 |
 | okwsh | python3 | 单文件本机 WebShell：系统账号登录、多标签终端、文件面板、虚拟显示器图形视图 |
 | okqn | bash | 基于 qshell 的七牛云存储同步与静态索引生成 |
 | others/f21sys | bash | chroot（/home/lsf）环境准备：bind 挂载 proc/srv/sys/run/dev 后进入，并生成 boot.sh |
