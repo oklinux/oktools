@@ -98,7 +98,8 @@ void cj_update(cookie_jar *j, const char *url, const char *set_cookie) {
   j->v = xrealloc(j->v, sizeof(cookie_ent) * (j->n + 1));
   cookie_ent *e = &j->v[j->n++];
   memset(e, 0, sizeof(*e));
-  snprintf(e->host, sizeof(e->host), ".%s", u.host);
-  snprintf(e->name, sizeof(e->name), "%s", name);
+  if (u.host[0] == '.') snprintf(e->host, sizeof(e->host), "%s", u.host);
+  else snprintf(e->host, sizeof(e->host), ".%.*s", (int)sizeof(e->host) - 2, u.host);
+  snprintf(e->name, sizeof(e->name), "%.*s", (int)sizeof(e->name) - 1, name);
   snprintf(e->value, sizeof(e->value), "%s", value);
 }

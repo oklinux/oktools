@@ -6,6 +6,8 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -429,4 +431,21 @@ char *url_resolve(const char *base, const char *href) {
   }
   char *r = strb_take(&out);
   return r;
+}
+
+/* 逐级建目录（不用 shell） */
+int mkdir_p(const char *path) {
+  if (!path || !*path) return -1;
+  char tmp[4096];
+  snprintf(tmp, sizeof(tmp), "%s", path);
+  size_t n = strlen(tmp);
+  while (n > 1 && tmp[n - 1] == '/') tmp[--n] = 0;
+  for (char *p = tmp + 1; *p; p++) {
+    if (*p != '/') continue;
+    *p = 0;
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) { *p = '/'; return -1; }
+    *p = '/';
+  }
+  if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+  return 0;
 }

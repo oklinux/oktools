@@ -1,5 +1,6 @@
 /* okget：从 okwebview 拆出的下载器（HTTP(S) 分段 / eD2K / BT / OKUDP） */
 #include "ok.h"
+#include "okproto.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -29,13 +30,13 @@ static void infer_name(const char *url, const char *ctype_hdr, char *out, size_t
     const char *p = strrchr(u.path, '/');
     const char *name = p ? p + 1 : u.path;
     if (*name && strcmp(name, "/")) {
-      char tmp[512];
+      char tmp[2048];
       snprintf(tmp, sizeof(tmp), "%s", name);
       char *q = strchr(tmp, '?');
       if (q) *q = 0;
-      if (*tmp) { snprintf(out, outlen, "%s", tmp); return; }
+      if (*tmp) { snprintf(out, outlen, "%.*s", (int)outlen - 1, tmp); return; }
     }
-    snprintf(out, outlen, "%s", u.host);
+    snprintf(out, outlen, "%.*s", (int)outlen - 1, u.host);
     return;
   }
   snprintf(out, outlen, "download.bin");
@@ -191,7 +192,9 @@ int dl_http_run(const dl_opts *o) {
 }
 
 int dl_run(const dl_opts *o) {
-  if (!o || !o->url) return -1;
+  if (!o) return -1;
+  if (o->ed2k_share_dir) return okget_ed2k_share(o->ed2k_share_dir, o->ed2k_share_port, g_verbose);
+  if (!o->url || !o->url[0]) return -1;
   if (is_okudp(o->url)) return okget_okudp(o);
   if (is_ed2k(o->url)) return okget_ed2k(o);
   if (is_torrent(o->url)) return okget_bt(o);
@@ -251,6 +254,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(a, "--no-dht")) o.no_dht = 1;
     else if (!strcmp(a, "--no-utp")) o.no_utp = 1;
     else if (!strcmp(a, "--allow-tcp")) o.allow_tcp = 1;
+    else if (!strcmp(a, "--use-utp")) o.use_utp = 1;
     else if (!strcmp(a, "--no-punch")) o.no_punch = 1;
     else if (!strcmp(a, "--no-okudp-punch")) o.no_okudp_punch = 1;
     else if (!strcmp(a, "--via-okudp")) o.via_okudp = 1;
@@ -262,6 +266,8 @@ int main(int argc, char **argv) {
     else if (!strcmp(a, "--bt-pieces") && i + 1 < argc) o.bt_pieces = atoi(argv[++i]);
     else if (!strcmp(a, "--bt-peer") && i + 1 < argc) o.bt_peer = argv[++i];
     else if (!strcmp(a, "--bt-seed") && i + 1 < argc) o.bt_seed = atoi(argv[++i]);
+    else if (!strcmp(a, "--ed2k-share") && i + 1 < argc) o.ed2k_share_dir = argv[++i];
+    else if (!strcmp(a, "--ed2k-share-port") && i + 1 < argc) o.ed2k_share_port = atoi(argv[++i]);
     else if (!strcmp(a, "--bind-iface") && i + 1 < argc) o.bind_iface = argv[++i];
     else if (!strcmp(a, "--stun-server") && i + 1 < argc) o.stun_server = argv[++i];
     else if (!strcmp(a, "--ed2k-servers") && i + 1 < argc) o.ed2k_servers = argv[++i];
@@ -273,7 +279,11 @@ int main(int argc, char **argv) {
     else if (a[0] == '-') { fprintf(stderr, "未知选项: %s\n", a); usage(); return 2; }
     else pos = a;
   }
-  if (!pos) { usage(); return 2; }
+  if (!pos) {
+    if (o.ed2k_share_dir) { o.url = ""; int rc0 = dl_run(&o); return rc0 == 0 ? 0 : 1; }
+    usage();
+    return 2;
+  }
   o.url = pos;
   int rc = dl_run(&o);
   return rc == 0 ? 0 : 1;

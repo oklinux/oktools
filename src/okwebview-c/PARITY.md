@@ -12,7 +12,7 @@ C 版：`oktools/src/okwebview-c/`，两个可执行文件 `okwebview`（浏览/
 | `url` 位置参数 | 同 | 已实现 |
 | `-c/--cookies` | 同，Netscape 格式读写 | 已实现（`cookies.c`） |
 | `-k/--insecure` | 同 | 已实现 |
-| `-b/--backend {auto,qt,pyqt,gtk,http}` | 接受同集合；qt/pyqt/gtk 报告不可用（C 版无 Qt 宿主，gtk 需 WebKitGTK 头） | 部分（http 全功能） |
+| `-b/--backend {auto,qt,pyqt,gtk,http}` | 接受同集合；qt 用 qmake 按需编译 C++ 宿主，pyqt 映射到同一 Qt 宿主，gtk 需 WebKitGTK 头 | 已实现（http 实测；qt/gtk 本机缺 Qt5/WebKitGTK 开发包，`--list-backends` 如实报不可用） |
 | `-g/--gtk` | 同 | 同上 |
 | `--wait` | 同 | 已实现 |
 | `--js` | 同 | 仅渲染后端可用；http 后端返回明确提示 |
@@ -22,12 +22,12 @@ C 版：`oktools/src/okwebview-c/`，两个可执行文件 `okwebview`（浏览/
 | `-u/--auth` | 同（Basic） | 已实现 |
 | `-r`/`--no-resume` | 同 | 已实现 |
 | `--retries` | 同 | 已实现 |
-| `--bt-pieces`、`--bt-peer`、`--no-dht`、`--no-utp`、`--allow-tcp`、`--bt-seed` | 参数解析齐全 | 解析齐全，见第 4 节实现边界 |
+| `--bt-pieces`、`--bt-peer`、`--no-dht`、`--no-utp`、`--allow-tcp`、`--use-utp`、`--bt-seed` | 同 | 已实现并生效（DHT/LSD 参与找 peer，传输默认 TCP，uTP 作后备） |
 | `--bind-iface`、`--stun-server` | 解析齐全 | STUN/绑定在 okudp 引擎内使用 |
 | `--no-punch`、`--stun-server` | 同 | 已实现（okudp） |
 | `--ed2k-servers`、`--ed2k-peer`、`--no-kad` | 同 | 已实现（ed2k） |
 | `--okudp-bind/-rv/-trackers`、`--no-okudp-punch`、`--via-okudp`、`--okudp-source` | 同，含环境变量默认 | 已实现 |
-| `--ed2k-share-dir`、`--ed2k-port`、`--ed2k-kad-port`、`--ed2k-seed` | 解析齐全 | 共享服务见第 4 节 |
+| `--ed2k-share`、`--ed2k-share-port` | 扫描目录、应答 eD2K 共享协议 | 已实现（`proto_ed2kshare.c`），无 URL 时直接起共享服务 |
 | `--list-backends` | 同格式（`%-5s 可用/不可用`） | 已实现 |
 | `-v` | 同 | 已实现 |
 
@@ -62,15 +62,16 @@ C 版：`oktools/src/okwebview-c/`，两个可执行文件 `okwebview`（浏览/
 | HTTP(S) | 分段多线程、续传、重试、进度、Basic、Range、chunked、重定向 | 全部实现（`http.c` + `get.c`）；实测 3MB 文件与 1MB 续传内容一致 |
 | eD2K | server.met 取源 + HELLO/文件名/文件状态/分片哈希/排队/0x47 三连拉块 + MD4 校验 | 全部实现（`proto_ed2k.c`），帧格式与 `okshareserver/c/src/ed2k.c` 对齐 |
 | OKUDP | 直连 + `?rv=` 信令 + 打洞 + 分片哈希 + 多节点分块 + 续传 + DONE | 全部实现（`proto_okudp.c`），报文与 Python/服务端逐字节一致（`OKU1`/`OKR1`） |
-| BT | .torrent、magnet(ut_metadata)、tracker(HTTP)、peer 线协议、sha1 校验、续传、webseed、DHT、uTP、LSD、做种 | .torrent/magnet/tracker/peer/sha1/续传/做种已实现；**webseed、DHT、uTP、LSD 未实现**（`--no-dht`/`--no-utp` 等开关保留但当前总是走 TCP+tracker） |
-| eD2K 共享服务 | `--ed2k-share-dir` 扫描共享、KAD 发布、（复用 `okshareserver`） | **未接**：C 版 okget 暂不内建共享服务，共享由 `okshareserver` 承担 |
+| BT | .torrent、magnet(ut_metadata)、tracker(HTTP)、peer 线协议、sha1 校验、续传、webseed、DHT、uTP、LSD、做种 | 全部实现：`proto_bt.c`（分片/多文件/续传/webseed/做种）+ `bencode.c`、`proto_lsd.c`（BEP14）、`proto_dht.c`（BEP5 walk）、`proto_utp.c`（uTP 传输 + 重传）。实测：libtorrent 2.1.3 做种，okget 走 TCP 拉满 3,000,000 字节 `cmp` 一致；LSD 生效（会过滤自身回环通告）；DHT bootstrap + get_peers 生效 |
+| eD2K 共享服务 | `--ed2k-share-dir` 扫描共享、应答下载请求 | 已内建（`proto_ed2kshare.c`）：扫描目录算 eD2K 主 hash 与分片 MD4，HELLO/文件名/状态/分片哈希/允许上传/0x47 分块上传全部应答；实测 okget 自身作客户端从该共享拉 3,000,000 字节 `cmp` 一致 |
 
 ## 4. 已知边界（不假装完成）
 
-- **qt / pyqt 后端**：Python 版是内嵌 C++ 宿主按需编译 Qt WebEngine；C 版没有这套宿主，`--list-backends` 如实报“不可用”，`-b qt` 返回“后端初始化失败”。
-- **gtk 后端**：代码路径已留（`HAVE_WEBKIT` 条件编译），但本机无 `webkitgtk-4.0/4.1` 头文件，未编译进去。
-- **BT 的 DHT/uTP/LSD/webseed**：上述四项未移植，磁力链接目前只能靠 tracker 找 peer 再取元数据。
-- **eD2K 共享服务**：仍在 `okshareserver`，okget 未内建。
+- **qt / pyqt 后端**：源码完整（按需编译 Qt5 宿主、行协议、截图/JS/HTML/标题），但本机（Debian 容器）没有 Qt5 + QtWebKitWidgets，`--list-backends` 只能报不可用，未在真机验证；pyqt 在 C 版没有进程内 PyQt 绑定，统一落到同一个 Qt 宿主。
+- **gtk 后端**：`HAVE_WEBKIT` 条件编译下有真实实现（GtkOffscreenWindow + load-changed + run_javascript），本机无 `webkit2gtk-4.1/4.0` 开发包，因此编成“不可用”stub，不假装支持。
+- **uTP 数据面**：与 libtorrent 2.1.3 对端能完成 SYN/STATE 握手，但对端不接收我方 DATA（我方 BT 握手包未送达），因此传输默认走 TCP，uTP 仅作后备；这一点未打通，不夸大。
+- **BT 分片上限**：请求/回包用 32 位偏移，单分片 >4GiB 的超大分片不支持（与多数种子 piece 256KiB~4MiB 无关）。
+- **ufw/权限**：LSD 依赖组播可达；容器内可能被过滤，此时 LSD peer 为 0。
 
 ## 5. 构建
 

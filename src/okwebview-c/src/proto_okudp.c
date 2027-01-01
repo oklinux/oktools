@@ -88,7 +88,7 @@ static int addrs_same(const struct sockaddr_in *a, const struct sockaddr_in *b) 
 static const char *fmt_addr(const struct sockaddr_in *a, char *buf, size_t n) {
   char ip[64];
   inet_ntop(AF_INET, &a->sin_addr, ip, sizeof(ip));
-  snprintf(buf, n, "%s:%d", ip, ntohs(a->sin_port));
+  snprintf(buf, n, "%.*s:%d", n > 8 ? (int)(n - 8) : 16, ip, ntohs(a->sin_port));
   return buf;
 }
 
@@ -106,7 +106,7 @@ static int parse_endpoint(const char *spec, int defport, struct sockaddr_in *out
     *colon = 0;
     port = atoi(colon + 1);
   }
-  snprintf(host, sizeof(host), "%s", s);
+  snprintf(host, sizeof(host), "%.*s", (int)sizeof(host) - 1, s);
   if (!host[0] || port <= 0 || port > 65535) return -1;
   struct addrinfo hints, *res = NULL;
   memset(&hints, 0, sizeof(hints));
@@ -322,6 +322,7 @@ int okget_okudp(const dl_opts *o) {
       if (n < 13 || memcmp(buf, U_MAGIC, 4)) continue;
       uint8_t typ = buf[4];
       uint32_t rsid = rd32(buf + 5), seq = rd32(buf + 9);
+      (void)seq;
       if (typ == U_PUNCH) { add_peer(&from); continue; }
       if (typ == U_ERROR) {
         if (have_meta == 0) fprintf(stderr, "okudp 对端拒绝: %.*s\n", (int)(n - 13), buf + 13);

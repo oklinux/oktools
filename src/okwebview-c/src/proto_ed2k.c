@@ -558,7 +558,8 @@ int okget_ed2k(const dl_opts *o) {
       char ip[64];
       int port = 0;
       if (sscanf(t, "%63[^:]:%d", ip, &port) == 2) {
-        snprintf(servers[nsrv].ip, sizeof(servers[nsrv].ip), "%s", ip);
+        snprintf(servers[nsrv].ip, sizeof(servers[nsrv].ip), "%.*s",
+                 (int)sizeof(servers[nsrv].ip) - 1, ip);
         servers[nsrv].port = port;
         nsrv++;
       }
@@ -580,7 +581,8 @@ int okget_ed2k(const dl_opts *o) {
       char ip[64];
       int port = 0;
       if (sscanf(t, "%63[^:]:%d", ip, &port) == 2) {
-        snprintf(sources[nsrc].ip, sizeof(sources[nsrc].ip), "%s", ip);
+        snprintf(sources[nsrc].ip, sizeof(sources[nsrc].ip), "%.*s",
+                 (int)sizeof(sources[nsrc].ip) - 1, ip);
         sources[nsrc].port = port;
         nsrc++;
       }

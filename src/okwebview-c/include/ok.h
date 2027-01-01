@@ -33,6 +33,7 @@ void vlog(const char *fmt, ...);
 uint32_t rand32(void);
 void rand_bytes(unsigned char *p, size_t n);
 int set_nonblock(int fd);
+int mkdir_p(const char *path);
 
 double now_mono(void);
 void sleep_ms(int ms);
@@ -129,6 +130,8 @@ typedef struct {
   int via_okudp;
   int no_kad;
   int bt_seed;
+  const char *ed2k_share_dir;
+  int ed2k_share_port;
 } dl_opts;
 
 int dl_run(const dl_opts *o);              /* 自动分派 */

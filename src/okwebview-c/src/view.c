@@ -30,46 +30,26 @@ static char *search_url(const char *kw) {
 }
 
 /* ---------------- 后端抽象 ---------------- */
-typedef struct view view;
-typedef struct {
-  const char *name;
-  int (*open)(view *, const char *url);
-  const char *(*text)(view *);
-  const char *(*html)(view *);
-  const char *(*title)(view *);
-  const char *(*url)(view *);
-  void (*forms)(view *, int show_hidden);
-  void (*links)(view *, int limit);
-  const char *(*js)(view *, const char *expr);
-  const char *(*shot)(view *, const char *path);
-  const char *(*wait)(view *, int ms);
-  int (*post)(view *, int argc, char **argv);
-  int (*fill)(view *, const char *selector, const char *value);
-  int (*click)(view *, const char *selector);
-  void (*cookies)(view *);
-} backend_vt;
+#include "backend.h"
 
-struct view {
-  const backend_vt *vt;
-  char *cur_url;
-  strb raw;
-  html_doc doc;
-  cookie_jar jar;
-  int insecure;
-  const char *cookie_file;
-  strb scratch;
-};
+char *v_scratch(view_t *v) { return (char *)strb_str(&v->scratch); }
+
+static void __attribute__((unused)) scratch_reset(view_t *v) {
+  strb_free(&v->scratch);
+  strb_init(&v->scratch);
+  strb_adds(&v->scratch, "");
+}
 
 /* ---------------- HTTP 后端 ---------------- */
-static int http_open_abs(view *v, const char *url);
-static int http_open(view *v, const char *url_in) {
+static int http_open_abs(view_t *v, const char *url);
+static int http_open(view_t *v, const char *url_in) {
   char *resolved = url_resolve(v->cur_url, url_in);
   int rc = http_open_abs(v, resolved);
   free(resolved);
   return rc;
 }
 
-static int http_open_abs(view *v, const char *url) {
+static int http_open_abs(view_t *v, const char *url) {
   http_opts o;
   memset(&o, 0, sizeof(o));
   o.insecure = v->insecure;
@@ -99,12 +79,12 @@ static int http_open_abs(view *v, const char *url) {
   return 0;
 }
 
-static const char *http_text(view *v) { return v->doc.text ? v->doc.text : ""; }
-static const char *http_html(view *v) { return strb_str(&v->raw); }
-static const char *http_title(view *v) { return v->doc.title ? v->doc.title : ""; }
-static const char *http_url(view *v) { return v->cur_url ? v->cur_url : ""; }
+static const char *http_text(view_t *v) { return v->doc.text ? v->doc.text : ""; }
+static const char *http_html(view_t *v) { return strb_str(&v->raw); }
+static const char *http_title(view_t *v) { return v->doc.title ? v->doc.title : ""; }
+static const char *http_url(view_t *v) { return v->cur_url ? v->cur_url : ""; }
 
-static void http_forms(view *v, int show_hidden) {
+static void http_forms(view_t *v, int show_hidden) {
   int total = 0;
   for (size_t i = 0; i < v->doc.nforms; i++) {
     html_form *f = &v->doc.forms[i];
@@ -119,24 +99,24 @@ static void http_forms(view *v, int show_hidden) {
   if (!total) printf("没有可见输入元素\n");
 }
 
-static void http_links(view *v, int limit) {
+static void http_links(view_t *v, int limit) {
   size_t shown = 0;
   for (size_t i = 0; i < v->doc.nlinks && (int)shown < limit; i++, shown++)
     printf("%zu. %s -> %s\n", i, v->doc.links[i].text, v->doc.links[i].href);
   if ((int)v->doc.nlinks > limit) printf("仅显示前 %d 条\n", limit);
 }
 
-static const char *http_js(view *v, const char *expr) {
+static const char *http_js(view_t *v, const char *expr) {
   (void)v; (void)expr;
   return "该后端不支持 JS（http 后端无 JS 引擎）";
 }
 
-static const char *http_shot(view *v, const char *path) {
+static const char *http_shot(view_t *v, const char *path) {
   (void)v; (void)path;
   return "该后端不支持截图（http 后端无渲染）";
 }
 
-static const char *http_wait(view *v, int ms) {
+static const char *http_wait(view_t *v, int ms) {
   (void)v;
   sleep_ms(ms);
   strb_free(&v->scratch);
@@ -145,7 +125,7 @@ static const char *http_wait(view *v, int ms) {
   return strb_str(&v->scratch);
 }
 
-static int http_post(view *v, int argc, char **argv) {
+static int http_post(view_t *v, int argc, char **argv) {
   strb body;
   strb_init(&body);
   for (int i = 0; i < argc; i++) {
@@ -181,7 +161,7 @@ static int http_post(view *v, int argc, char **argv) {
   return 0;
 }
 
-static void http_cookies(view *v) {
+static void http_cookies(view_t *v) {
   ok_url u;
   if (!v->cur_url || url_parse(v->cur_url, &u) != 0) return;
   for (size_t i = 0; i < v->jar.n; i++)
@@ -208,7 +188,7 @@ static const char *sel_to_name(const char *sel) {
   return name;
 }
 
-static int http_fill(view *v, const char *selector, const char *value) {
+static int http_fill(view_t *v, const char *selector, const char *value) {
   const char *name = sel_to_name(selector);
   for (size_t i = 0; i < v->doc.nforms; i++)
     for (size_t j = 0; j < v->doc.forms[i].nfields; j++) {
@@ -223,7 +203,7 @@ static int http_fill(view *v, const char *selector, const char *value) {
   return -1;
 }
 
-static int http_click(view *v, const char *selector) {
+static int http_click(view_t *v, const char *selector) {
   const char *name = sel_to_name(selector);
   /* 找到含该字段的表单并提交；找不到则按链接文字/编号处理 */
   for (size_t i = 0; i < v->doc.nforms; i++) {
@@ -328,17 +308,10 @@ static const backend_vt http_vt = {
   .cookies = http_cookies,
 };
 
-/* gtk 后端：C 版用 WebKitGTK（需头文件与显示） */
-#ifdef HAVE_WEBKIT
-/* 该分支在具备 webkit2gtk 头文件的环境编译；实现见 gtk_backend.c */
-extern const backend_vt gtk_vt;
-#endif
-
 static int backend_available(const char *name) {
   if (!strcmp(name, "http")) return 1;
-#ifdef HAVE_WEBKIT
-  if (!strcmp(name, "gtk")) return 1;
-#endif
+  if (!strcmp(name, "qt") || !strcmp(name, "pyqt")) return ok_qt_available();
+  if (!strcmp(name, "gtk")) return ok_gtk_available();
   return 0;
 }
 
@@ -349,16 +322,15 @@ static void backend_status(void) {
 }
 
 static const backend_vt *create_backend(const char *name) {
+  /* auto：与 Python 版同序探测 qt → pyqt → gtk → http */
   if (!strcmp(name, "auto")) {
-#ifdef HAVE_WEBKIT
-    if (getenv("DISPLAY")) return &gtk_vt;
-#endif
+    if (ok_qt_available()) return &ok_qt_vt;
+    if (ok_gtk_available()) return &ok_gtk_vt;
     return &http_vt;
   }
   if (!strcmp(name, "http")) return &http_vt;
-#ifdef HAVE_WEBKIT
-  if (!strcmp(name, "gtk")) return &gtk_vt;
-#endif
+  if ((!strcmp(name, "qt") || !strcmp(name, "pyqt")) && ok_qt_available()) return &ok_qt_vt;
+  if (!strcmp(name, "gtk") && ok_gtk_available()) return &ok_gtk_vt;
   return NULL;
 }
 
@@ -388,9 +360,9 @@ static void print_help(void) {
 " q       退出\n");
 }
 
-static int64_t link_count(view *v) { return (int64_t)v->doc.nlinks; }
+static int64_t link_count(view_t *v) { return (int64_t)v->doc.nlinks; }
 
-static int64_t print_links(view *v, int64_t offset) {
+static int64_t print_links(view_t *v, int64_t offset) {
   int64_t total = link_count(v);
   if (offset >= total) {
     printf("没有更多链接\n");
@@ -400,7 +372,7 @@ static int64_t print_links(view *v, int64_t offset) {
   if (n > LINK_BATCH) n = LINK_BATCH;
   for (int64_t i = 0; i < n; i++) {
     html_link *l = &v->doc.links[offset + i];
-    char text[64];
+    char text[300];
     snprintf(text, sizeof(text), "%s", l->text[0] ? l->text : "(无文字)");
     printf("%lld %s\n", (long long)(offset + i + 1), text);
     printf("  %s\n", l->href);
@@ -441,14 +413,14 @@ static int spawn_okget(const char *url, const char *out, int threads,
   return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
-static void do_download(view *v, char **args, int nargs) {
+static void do_download(view_t *v, char **args, int nargs) {
   if (nargs < 1) { printf("用法: d URL [文件名]\n"); return; }
   int th = (nargs >= 3 && atoi(args[2]) > 0) ? atoi(args[2]) : 4;
   int rc = spawn_okget(args[0], nargs >= 2 ? args[1] : NULL, th, v->insecure, 3, 1, NULL);
   if (rc != 0) printf("下载失败（okget 退出码 %d）\n", rc);
 }
 
-static void repl(view *v, const char *cookie_file, int insecure) {
+static void repl(view_t *v, const char *cookie_file, int insecure) {
   printf("okwebview（后端 %s），? 看命令，q 退出。\n", v->vt->name);
   int64_t offset = 0;
   char line[4096];
@@ -640,7 +612,7 @@ int main(int argc, char **argv) {
   const backend_vt *vt = create_backend(backend);
   if (!vt) { printf("后端初始化失败: 不可用 %s\n", backend); return 1; }
 
-  view v;
+  view_t v;
   memset(&v, 0, sizeof(v));
   v.vt = vt;
   v.insecure = insecure;

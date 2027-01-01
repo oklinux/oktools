@@ -6,9 +6,9 @@ LDFLAGS ?=
 LIBS     = -lssl -lcrypto -lpthread
 
 SRC_COMMON = src/util.c src/http.c src/page.c src/cookies.c
-SRC_VIEW   = src/view.c
+SRC_VIEW   = src/view.c src/qt_backend.c src/gtk_backend.c
 SRC_GET    = src/get.c
-SRC_PROTO  = src/proto_okudp.c src/proto_bt.c src/proto_ed2k.c
+SRC_PROTO  = src/bencode.c src/proto_okudp.c src/proto_bt.c src/proto_ed2k.c src/proto_lsd.c src/proto_dht.c src/proto_utp.c src/proto_ed2kshare.c
 
 OBJ_COMMON = $(SRC_COMMON:.c=.o)
 OBJ_PROTO  = $(SRC_PROTO:.c=.o)
@@ -17,17 +17,27 @@ BIN = okwebview okget
 
 all: $(BIN)
 
-okwebview: $(OBJ_COMMON) src/view.o
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LIBS)
+okwebview: $(OBJ_COMMON) src/view.o src/qt_backend.o src/gtk_backend.o
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LIBS) $(WEBKIT_LIBS)
 
 okget: $(OBJ_COMMON) $(OBJ_PROTO) src/get.o
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LIBS)
+
+# webkit2gtk 探测（有就编真实 GTK 后端，没有就退化为不可用）
+WEBKIT_CFLAGS := $(shell pkg-config --cflags webkit2gtk-4.1 2>/dev/null || pkg-config --cflags webkit2gtk-4.0 2>/dev/null)
+WEBKIT_LIBS   := $(shell pkg-config --libs webkit2gtk-4.1 2>/dev/null || pkg-config --libs webkit2gtk-4.0 2>/dev/null)
+
+src/gtk_backend.o: src/gtk_backend.c include/ok.h include/backend.h
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(if $(WEBKIT_CFLAGS),$(WEBKIT_CFLAGS) -DHAVE_WEBKIT) -c -o $@ $<
+
+src/view.o src/qt_backend.o: src/view.c include/backend.h
+$(OBJ_PROTO): include/okbencode.h
 
 %.o: %.c include/ok.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c -o $@ $<
 
 clean:
-	rm -f $(OBJ_COMMON) $(OBJ_PROTO) src/view.o src/get.o $(BIN)
+	rm -f $(OBJ_COMMON) $(OBJ_PROTO) src/view.o src/get.o src/qt_backend.o src/gtk_backend.o $(BIN)
 
 install: all
 	install -D -m 755 okwebview $(DESTDIR)/usr/bin/okwebview

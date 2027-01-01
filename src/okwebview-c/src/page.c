@@ -149,7 +149,7 @@ int html_parse(const char *html, html_doc *d) {
           continue;
         }
       } else if (!strcmp(name, "script") || !strcmp(name, "style")) {
-        char close[32];
+        char close[64];
         snprintf(close, sizeof(close), "</%s>", name);
         const char *t_end = strcasestr(end + 1, close);
         if (t_end) { p = t_end + strlen(close); continue; }
