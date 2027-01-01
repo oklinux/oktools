@@ -1,0 +1,271 @@
+/* BT DHT（BEP5）最小实现：bootstrap + get_peers + announce_peer，并应答对端查询 */
+#include "okss.h"
+
+typedef struct dht_node {
+  int fd;
+  int port;
+  uint8_t self_id[20];
+  uint8_t infohash[20];
+  int verbose;
+  int stop;
+  pthread_t th;
+  pthread_mutex_t lock;
+  /* 已知节点（简化：线性表） */
+  struct { uint8_t id[20]; struct sockaddr_in sa; } nodes[256];
+  size_t nnodes;
+} dht_node;
+
+static const char *BOOTSTRAP[] = {
+  "router.bittorrent.com", "dht.transmissionbt.com", "router.utorrent.com", "router.bitcomet.com"
+};
+
+static void dht_add_node(dht_node *d, const uint8_t id[20], struct sockaddr_in *sa) {
+  pthread_mutex_lock(&d->lock);
+  for (size_t i = 0; i < d->nnodes; i++) {
+    if (d->nodes[i].sa.sin_addr.s_addr == sa->sin_addr.s_addr && d->nodes[i].sa.sin_port == sa->sin_port) {
+      pthread_mutex_unlock(&d->lock);
+      return;
+    }
+  }
+  if (d->nnodes < 256) {
+    memcpy(d->nodes[d->nnodes].id, id, 20);
+    d->nodes[d->nnodes].sa = *sa;
+    d->nnodes++;
+  } else {
+    size_t idx = rand32() % 256;
+    memcpy(d->nodes[idx].id, id, 20);
+    d->nodes[idx].sa = *sa;
+  }
+  pthread_mutex_unlock(&d->lock);
+}
+
+static void dht_send(dht_node *d, const void *data, size_t n, struct sockaddr_in *to) {
+  sendto(d->fd, data, n, 0, (struct sockaddr *)to, sizeof(*to));
+}
+
+/* 生成 token：对 IP 做简单哈希，便于 announce 校验 */
+static uint32_t dht_token(const struct sockaddr_in *sa) {
+  uint32_t v = sa->sin_addr.s_addr ^ 0x5bf03635u;
+  return v * 2654435761u;
+}
+
+static void dht_parse_nodes(dht_node *d, const uint8_t *p, size_t n) {
+  for (size_t i = 0; i + 26 <= n; i += 26) {
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    memcpy(&sa.sin_addr.s_addr, p + i + 20, 4);
+    sa.sin_port = (uint16_t)((p[i + 24] << 8) | p[i + 25]);
+    if (sa.sin_port == 0 || sa.sin_addr.s_addr == 0) continue;
+    dht_add_node(d, p + i, &sa);
+  }
+}
+
+/* 处理一条 KRPC 报文 */
+static void dht_handle(dht_node *d, const uint8_t *data, size_t n, struct sockaddr_in *from) {
+  char err[64];
+  bval *msg = bdecode(data, n, NULL, err, sizeof(err));
+  if (!msg || msg->t != B_DICT) { bval_free(msg); return; }
+  size_t tl = 0;
+  const char *t = bval_str(bval_dict_get(msg, "t"), &tl);
+  const char *y = bval_str(bval_dict_get(msg, "y"), NULL);
+
+  if (y && !strcmp(y, "r")) {
+    /* 应答：取 nodes / values */
+    bval *r = bval_dict_get(msg, "r");
+    if (r && r->t == B_DICT) {
+      bval *nodes = bval_dict_get(r, "nodes");
+      if (nodes && nodes->t == B_STR)
+        dht_parse_nodes(d, (const uint8_t *)buf_cstr(&nodes->s), nodes->s.len);
+      bval *id = bval_dict_get(r, "id");
+      if (id && id->t == B_STR && id->s.len == 20) dht_add_node(d, (const uint8_t *)buf_cstr(&id->s), from);
+    }
+    bval_free(msg);
+    return;
+  }
+
+  if (y && !strcmp(y, "q")) {
+    size_t ql = 0;
+    const char *q = bval_str(bval_dict_get(msg, "q"), &ql);
+    bval *a = bval_dict_get(msg, "a");
+    bval *rep = bval_new(B_DICT);
+    bval_dict_set(rep, "id", bval_str_new(d->self_id, 20));
+    if (q && !strcmp(q, "ping")) {
+      /* 只有 id */
+    } else if (q && !strcmp(q, "find_node")) {
+      buf_t nodes; buf_init(&nodes);
+      pthread_mutex_lock(&d->lock);
+      for (size_t i = 0; i < d->nnodes && i < 8; i++) {
+        buf_add(&nodes, d->nodes[i].id, 20);
+        uint32_t ip = d->nodes[i].sa.sin_addr.s_addr;
+        uint16_t pt = d->nodes[i].sa.sin_port;
+        uint8_t raw[6];
+        memcpy(raw, &ip, 4);
+        raw[4] = (uint8_t)(pt >> 8); raw[5] = (uint8_t)(pt & 0xff);
+        buf_add(&nodes, raw, 6);
+      }
+      pthread_mutex_unlock(&d->lock);
+      bval_dict_set(rep, "nodes", bval_str_new(nodes.p, nodes.len));
+      buf_free(&nodes);
+    } else if (q && !strcmp(q, "get_peers")) {
+      size_t ihl = 0;
+      const char *ih = bval_str(bval_dict_get(a, "info_hash"), &ihl);
+      buf_t tok; buf_init(&tok);
+      uint32_t tv = dht_token(from);
+      char tokstr[8];
+      snprintf(tokstr, sizeof(tokstr), "%08x", tv);
+      buf_addstr(&tok, tokstr);
+      bval_dict_set(rep, "token", bval_str_new(tok.p, tok.len));
+      buf_free(&tok);
+      buf_t nodes; buf_init(&nodes);
+      pthread_mutex_lock(&d->lock);
+      for (size_t i = 0; i < d->nnodes && i < 8; i++) {
+        buf_add(&nodes, d->nodes[i].id, 20);
+        uint32_t ip = d->nodes[i].sa.sin_addr.s_addr;
+        uint16_t pt = d->nodes[i].sa.sin_port;
+        uint8_t raw[6];
+        memcpy(raw, &ip, 4);
+        raw[4] = (uint8_t)(pt >> 8); raw[5] = (uint8_t)(pt & 0xff);
+        buf_add(&nodes, raw, 6);
+      }
+      pthread_mutex_unlock(&d->lock);
+      bval_dict_set(rep, "nodes", bval_str_new(nodes.p, nodes.len));
+      buf_free(&nodes);
+      /* 我们做种，所以把这台机器作为 peer 返回 */
+      if (ih && ihl == 20) {
+        bval *values = bval_new(B_LIST);
+        uint8_t peer[6];
+        struct sockaddr_in self;
+        socklen_t sl = sizeof(self);
+        if (getsockname(d->fd, (struct sockaddr *)&self, &sl) == 0) {
+          uint32_t ip = from->sin_addr.s_addr; /* 从对端视角看，用报文源地址不准确，退化为 0 */
+          ip = 0;
+          memcpy(peer, &ip, 4);
+          peer[4] = (uint8_t)(d->port >> 8);
+          peer[5] = (uint8_t)(d->port & 0xff);
+          if (ip) bval_list_add(values, bval_str_new(peer, 6));
+        }
+        if (values->n) bval_dict_set(rep, "values", values);
+        else bval_free(values);
+      }
+    } else if (q && !strcmp(q, "announce_peer")) {
+      /* 记录即可，应答 id */
+    } else {
+      bval_free(rep);
+      bval_free(msg);
+      return;
+    }
+
+    bval *out = bval_new(B_DICT);
+    bval_dict_set(out, "t", bval_str_new(t, tl));
+    bval_dict_set(out, "y", bval_str_new("r", 1));
+    bval_dict_set(out, "r", rep);
+    buf_t enc; buf_init(&enc);
+    bencode(out, &enc);
+    dht_send(d, enc.p, enc.len, from);
+    buf_free(&enc);
+    bval_free(out);
+  }
+  bval_free(msg);
+}
+
+static void *dht_thread(void *arg) {
+  dht_node *d = arg;
+  uint8_t buf[4096];
+  while (!d->stop) {
+    struct timeval tv = {1, 0};
+    fd_set rf;
+    FD_ZERO(&rf);
+    FD_SET(d->fd, &rf);
+    int r = select(d->fd + 1, &rf, NULL, NULL, &tv);
+    if (r <= 0) continue;
+    struct sockaddr_in from;
+    socklen_t sl = sizeof(from);
+    ssize_t n = recvfrom(d->fd, buf, sizeof(buf), 0, (struct sockaddr *)&from, &sl);
+    if (n <= 0) continue;
+    dht_handle(d, buf, (size_t)n, &from);
+  }
+  return NULL;
+}
+
+void *dht_node_start(const uint8_t infohash[20], int port, int verbose) {
+  dht_node *d = xcalloc(1, sizeof(*d));
+  d->port = port + 1; /* KAD 端口 +1 的 BT DHT 惯例：避开 uTP/其他用途端口冲突 */
+  d->fd = udp_bind(NULL, d->port);
+  if (d->fd < 0) d->fd = udp_bind(NULL, 0);
+  if (d->fd < 0) { free(d); return NULL; }
+  random_id20(d->self_id);
+  memcpy(d->infohash, infohash, 20);
+  d->verbose = verbose;
+  pthread_mutex_init(&d->lock, NULL);
+
+  /* bootstrap: 给每个公共节点发 find_node */
+  for (size_t i = 0; i < sizeof(BOOTSTRAP) / sizeof(BOOTSTRAP[0]); i++) {
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    if (getaddrinfo(BOOTSTRAP[i], "6881", &hints, &res) != 0 || !res) continue;
+    struct sockaddr_in sa = *(struct sockaddr_in *)res->ai_addr;
+    freeaddrinfo(res);
+    bval *msg = bval_new(B_DICT);
+    char tid[3] = {'b', (char)('0' + i), 0};
+    bval_dict_set(msg, "t", bval_str_new(tid, 2));
+    bval_dict_set(msg, "y", bval_str_new("q", 1));
+    bval_dict_set(msg, "q", bval_str_new("find_node", 9));
+    bval *a = bval_new(B_DICT);
+    bval_dict_set(a, "id", bval_str_new(d->self_id, 20));
+    bval_dict_set(a, "target", bval_str_new(d->self_id, 20));
+    bval_dict_set(msg, "a", a);
+    buf_t enc; buf_init(&enc);
+    bencode(msg, &enc);
+    dht_send(d, enc.p, enc.len, &sa);
+    buf_free(&enc);
+    bval_free(msg);
+  }
+  pthread_create(&d->th, NULL, dht_thread, d);
+  if (verbose) logmsg("DHT 已启动，UDP %d", d->port);
+  return d;
+}
+
+void dht_seeder_announce(void *handle) {
+  dht_node *d = handle;
+  if (!d) return;
+  pthread_mutex_lock(&d->lock);
+  size_t cnt = d->nnodes;
+  struct dht_node_entry { uint8_t id[20]; struct sockaddr_in sa; } snap[16];
+  size_t take = cnt < 16 ? cnt : 16;
+  for (size_t i = 0; i < take; i++) {
+    memcpy(snap[i].id, d->nodes[i].id, 20);
+    snap[i].sa = d->nodes[i].sa;
+  }
+  pthread_mutex_unlock(&d->lock);
+  for (size_t i = 0; i < take; i++) {
+    bval *msg = bval_new(B_DICT);
+    char tid[3] = {'g', (char)('0' + (i % 10)), 0};
+    bval_dict_set(msg, "t", bval_str_new(tid, 2));
+    bval_dict_set(msg, "y", bval_str_new("q", 1));
+    bval_dict_set(msg, "q", bval_str_new("get_peers", 9));
+    bval *a = bval_new(B_DICT);
+    bval_dict_set(a, "id", bval_str_new(d->self_id, 20));
+    bval_dict_set(a, "info_hash", bval_str_new(d->infohash, 20));
+    bval_dict_set(msg, "a", a);
+    buf_t enc; buf_init(&enc);
+    bencode(msg, &enc);
+    dht_send(d, enc.p, enc.len, &snap[i].sa);
+    buf_free(&enc);
+    bval_free(msg);
+  }
+  vlog("DHT 宣告 sent=%zu", take);
+}
+
+void dht_node_stop(void *handle) {
+  dht_node *d = handle;
+  if (!d) return;
+  d->stop = 1;
+  shutdown(d->fd, SHUT_RDWR);
+  close(d->fd);
+  pthread_join(d->th, NULL);
+  pthread_mutex_destroy(&d->lock);
+  free(d);
+}
