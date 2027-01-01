@@ -28,7 +28,7 @@
 #include <netdb.h>
 #include <pthread.h>
 
-#define OKSS_VERSION "0.1.23"
+#define OKSS_VERSION "0.1.24"
 
 /* ---------------- 基础工具 ---------------- */
 

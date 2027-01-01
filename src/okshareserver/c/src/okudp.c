@@ -460,13 +460,15 @@ static void on_hello(okudp_share *s, const uint8_t *pl, size_t plen,
 
   /* HELLO_ACK: <QIHI> size, block, namelen, nparts + name */
   buf_t pl2; buf_init(&pl2);
-  uint8_t head[20];
+  /* 负载布局 <QIH I>：size(8) block(4) namelen(u16) nparts(4) + name，共 18 字节 */
+  uint8_t head[18];
   wr64le(head, x->size);
   wr32le(head + 8, OKUDP_BLOCK);
-  uint32_t nl = (uint32_t)strlen(x->name);
-  wr32le(head + 12, nl);
-  wr32le(head + 16, (uint32_t)x->nparts);
-  buf_add(&pl2, head, 20);
+  uint16_t nl = (uint16_t)strlen(x->name);
+  head[12] = (uint8_t)(nl & 0xff);
+  head[13] = (uint8_t)(nl >> 8);
+  wr32le(head + 14, (uint32_t)x->nparts);
+  buf_add(&pl2, head, 18);
   buf_add(&pl2, x->name, nl);
   okudp_send_pl(s, OKUDP_HELLO_ACK, sid, 0, pl2.p, pl2.len, from);
   buf_free(&pl2);
@@ -475,6 +477,9 @@ static void on_hello(okudp_share *s, const uint8_t *pl, size_t plen,
 static void on_hash_req(okudp_share *s, okudp_sess *x, uint32_t seq,
                         const struct sockaddr_in *from) {
   size_t nchunk = (x->nparts + OKUDP_HASH_CHUNK - 1) / OKUDP_HASH_CHUNK;
+  if (s->verbose)
+    logmsg("OKUDP HASH_REQ seq=%u 会话 %s:%d 分片 %zu 组 %zu", seq,
+           inet_ntoa(from->sin_addr), ntohs(from->sin_port), x->nparts, nchunk);
   if (seq >= nchunk) return;
   size_t st = (size_t)seq * OKUDP_HASH_CHUNK;
   size_t cnt = x->nparts - st > OKUDP_HASH_CHUNK ? OKUDP_HASH_CHUNK : x->nparts - st;
