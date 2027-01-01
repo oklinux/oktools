@@ -4,21 +4,23 @@
 set -e
 REPO=$(cd "$(dirname "$0")/../../.." && pwd)
 cd "$REPO"
-VER=${1:-$(./okshareserver version)}
-ARCH=${ARCH:-all}
+CBIN=src/okshareserver/c/okshareserver
+make -s -C src/okshareserver/c >/dev/null
+VER=${1:-$($CBIN version)}
+ARCH=${ARCH:-$(dpkg --print-architecture 2>/dev/null || uname -m)}
 command -v dpkg-deb >/dev/null || { echo "缺少 dpkg-deb" >&2; exit 1; }
 
 ROOT=$(mktemp -d)
 chmod 755 "$ROOT"
 trap 'rm -rf "$ROOT"' EXIT
 
-install -Dm755 okshareserver "$ROOT/usr/bin/okshareserver"
+install -Dm755 "$CBIN" "$ROOT/usr/bin/okshareserver"
 install -Dm600 src/okshareserver/packaging/okshareserver.conf "$ROOT/etc/okshareserver.conf"
 install -Dm644 src/okshareserver/packaging/okshareserver.service "$ROOT/usr/lib/systemd/system/okshareserver.service"
 install -Dm755 src/okshareserver/packaging/okshareserver.init "$ROOT/etc/init.d/okshareserver"
 install -Dm644 src/okshareserver/packaging/okshareserver.1 "$ROOT/usr/share/man/man1/okshareserver.1"
 gzip -9n "$ROOT/usr/share/man/man1/okshareserver.1"
-install -Dm644 README.md "$ROOT/usr/share/doc/okshareserver/README.md"
+install -Dm644 src/okshareserver/c/README.md "$ROOT/usr/share/doc/okshareserver/README.md"
 install -Dm644 src/okshareserver/packaging/copyright "$ROOT/usr/share/doc/okshareserver/copyright"
 
 mkdir -p "$ROOT/DEBIAN"
@@ -31,7 +33,7 @@ Maintainer: oklinux <oklinux@users.noreply.github.com>
 Installed-Size: $(du -sk "$ROOT" | cut -f1)
 Section: admin
 Priority: optional
-Depends: python3 (>= 3.6)
+Depends: libc6 (>= 2.28), zlib1g
 Homepage: https://github.com/oklinux/oktools
 Description: BT/eD2K/KAD long-term seeding server
   扫描共享目录，长时间做种 BT 种子，通过 DHT/LSD/UDP tracker 通告，

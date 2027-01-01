@@ -7,7 +7,6 @@ After=network.target
 Type=simple
 EnvironmentFile=-/etc/okshareserver.conf
 ExecStart=/usr/bin/okshareserver serve
-Environment=PYTHONUNBUFFERED=1
 Restart=on-failure
 RestartSec=5
 

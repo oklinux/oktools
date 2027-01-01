@@ -6,7 +6,7 @@ okshareserver \- BT/eD2K/KAD long-term seeding service
 .RI [ command ]
 .RI [ options ]
 .SH DESCRIPTION
-okshareserver 从 okwebview 的共享与下载模块拆出，纯 Python 标准库实现。
+okshareserver 从 okwebview 的共享与下载模块拆出，纯 C 实现（仅依赖 glibc 与 zlib）。
 默认扫描 /Home/upload，长时间做种已有 BT 种子，通过 eD2K TCP 与 eMule KAD 共享文件，
 并提供 OKUDP/1 私有 UDP 文件回传服务（IPv6/IPv4 双栈、STUN + UDP tracker 打洞）。
 .PP
