@@ -259,6 +259,10 @@ static size_t kad_nearest(kad_node *k, const uint8_t target[16], kad_contact *ou
 
 /* ---------------- nodes.dat 引导 ---------------- */
 
+static uint32_t kad_le32(const uint8_t *p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
 static int kad_load_nodes_dat(kad_node *k) {
   const char *host = "upd.emule-security.org";
   const char *path = "/nodes.dat";
@@ -308,10 +312,21 @@ static int kad_load_nodes_dat(kad_node *k) {
   }
   const uint8_t *src = (plain && plen) ? plain : comp;
   size_t src_len = (plain && plen) ? plen : dlen;
-  if (src_len >= 4) {
-    uint32_t cnt = (uint32_t)src[0] | ((uint32_t)src[1] << 8) | ((uint32_t)src[2] << 16) | ((uint32_t)src[3] << 24);
-    size_t off = 4;
-    for (uint32_t i = 0; i < cnt && off + 24 <= src_len; i++) {
+  if (src_len >= 16) {
+    /* nodes.dat 有两种头：v1 直接是 4 字节计数；v2 是 [0][2][count] 12 字节头，
+       记录长度随之变化（25/34 字节），按 (总长-头长)/计数 反推步长 */
+    size_t off = 0;
+    uint32_t cnt = 0;
+    if (src_len >= 12 && kad_le32(src) == 0 && kad_le32(src + 4) == 2) {
+      cnt = kad_le32(src + 8);
+      off = 12;
+    } else {
+      cnt = kad_le32(src);
+      off = 4;
+    }
+    size_t stride = (cnt && src_len > off) ? (src_len - off) / cnt : 0;
+    if (stride < 22) stride = 25;
+    for (uint32_t i = 0; i < cnt && off + stride <= src_len; i++, off += stride) {
       uint8_t id[16];
       memcpy(id, src + off, 16);
       struct sockaddr_in sa;
@@ -319,8 +334,14 @@ static int kad_load_nodes_dat(kad_node *k) {
       sa.sin_family = AF_INET;
       memcpy(&sa.sin_addr.s_addr, src + off + 16, 4);
       sa.sin_port = (uint16_t)((src[off + 20] << 8) | src[off + 21]);
-      off += 24;
-      if (sa.sin_addr.s_addr && sa.sin_port) kad_add_contact(k, id, &sa, 0);
+      uint32_t ip = ntohl(sa.sin_addr.s_addr);
+      uint32_t a = ip >> 24;
+      /* 只收公网地址：排除 0/10/127/169.254/172.16-31/192.168/组播以上 */
+      int bad = (ip == 0) || (a == 0) || (a == 10) || (a == 127) || (a >= 224) ||
+                (a == 169 && ((ip >> 16) & 0xff) == 254) ||
+                (a == 172 && ((ip >> 16) & 0xff) >= 16 && ((ip >> 16) & 0xff) <= 31) ||
+                (a == 192 && ((ip >> 16) & 0xff) == 168);
+      if (!bad && sa.sin_port) kad_add_contact(k, id, &sa, 0);
     }
   }
   free(plain);
