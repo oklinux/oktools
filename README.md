@@ -8,6 +8,9 @@
 othertools/
 ├── README.md
 ├── okgnb  okwebview  okpkg  okssh  okvpn  ...   成品脚本，可直接拷到 /bin 用
+├── others/                                     跟具体主机绑死、不便打包的脚本
+│   ├── f21sys                                  chroot（/home/lsf）环境准备与进入
+│   └── qq-auto                                 Wine/CrossOver 下 QQ 自动登录
 └── src/
     ├── okrp/                                    多文件源码（C 工程 + 单文件安装包）
     └── okwsh/                                   okwsh 源码与 deb/rpm 打包脚本
@@ -15,6 +18,7 @@ othertools/
 
 根目录下的都是单文件成品：okgnb、okwebview 这类把自己要用的源码/二进制内嵌在
 脚本里，拷贝即用。`src/` 只放需要整目录维护的多文件源码（okrp、okwsh 打包）。
+`others/` 放的是绑死某台机器、不出包也不进 deb/rpm 流程的脚本。
 
 ## deb / rpm 规范化打包
 
@@ -59,7 +63,8 @@ packaging/
 | okwsh | python3 | 单文件本机 WebShell：系统账号登录、多标签终端、文件面板、虚拟显示器图形视图 |
 | okqn | bash | 基于 qshell 的七牛云存储同步与静态索引生成 |
 | mousekey | python3 | 键盘模拟鼠标与手机浏览器远程控制 |
-| qq-auto | bash | Wine 环境下 QQ 自动登录 |
+| others/f21sys | bash | chroot（/home/lsf）环境准备：bind 挂载 proc/srv/sys/run/dev 后进入，并生成 boot.sh |
+| others/qq-auto | bash | Wine 环境下 QQ 自动登录 |
 
 ---
 
@@ -321,12 +326,12 @@ okqn-<名称> setup           # 重建 systemd 服务
 
 同步使用 `qshell qupload2`，自动生成目录 `index.html`；对 iso/rpm/tgz/deb 等大文件设置下载类型；凌晨 3 点额外执行一次远端清理，删除本地已不存在的对象。
 
-### qq-auto
+### others/qq-auto
 
 Wine（或 CrossOver）环境下自动启动 QQ 并输入密码登录。
 
 ```bash
-./qq-auto
+./others/qq-auto
 ```
 
 首次运行生成 `~/.qq.pass` 模板，填入后再运行：
