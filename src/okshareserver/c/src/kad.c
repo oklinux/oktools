@@ -26,6 +26,7 @@
 #define KAD_TAG_FILENAME 0x01
 #define KAD_TAG_FILESIZE 0x02
 #define KAD_TAG_SOURCETYPE 0xFF
+#define KAD_TAG_SOURCEIP 0xFE
 #define KAD_TAG_SOURCEPORT 0xFD
 #define KAD_TAG_SOURCEUPORT 0xFC
 #define KAD_TAG_KADMISCOPTIONS 0xF2
@@ -62,6 +63,8 @@ typedef struct kad_node {
   size_t nfiles, fcap;
   kad_contact found[64];
   size_t nfound;
+  struct { uint8_t ip[4]; uint16_t port; } srcs[64];
+  size_t nsrc;
 } kad_node;
 
 /* ---------------- 标签与包 ---------------- */
@@ -372,6 +375,65 @@ static void kad_hello_res_payload(kad_node *k, buf_t *b) {
   buf_free(&tags);
 }
 
+/* SEARCH_RES：hash16 + count(u16 LE) + [id16 + tags]，取 SOURCEIP/SOURCEPORT/SOURCEUPORT */
+static void kad_parse_src_res(kad_node *k, const uint8_t *pl, size_t plen, const struct sockaddr_in *from) {
+  if (plen < 18) return;
+  uint16_t count = (uint16_t)(pl[16] | (pl[17] << 8));
+  size_t p = 18;
+  for (uint16_t i = 0; i < count; i++) {
+    if (p + 16 > plen) break;
+    p += 16;
+    uint8_t ip[4];
+    memcpy(ip, &from->sin_addr.s_addr, 4);
+    uint16_t tcp = 0;
+    while (p + 4 <= plen) {
+      uint8_t typ = pl[p];
+      uint16_t nl = (uint16_t)(pl[p + 1] | (pl[p + 2] << 8));
+      p += 3;
+      if (nl != 1 || p >= plen) break;
+      uint8_t tid = pl[p++];
+      if (typ == 0x02) {                       /* 字符串（u16 长度） */
+        if (p + 2 > plen) break;
+        uint16_t vl = (uint16_t)(pl[p] | (pl[p + 1] << 8));
+        p += 2;
+        if (p + vl > plen) break;
+        if (tid == KAD_TAG_SOURCEIP && vl >= 4) memcpy(ip, pl + p, 4);
+        p += vl;
+      } else if (typ == 0x03) {                /* u32 */
+        if (p + 4 > plen) break;
+        if (tid == KAD_TAG_SOURCEPORT) tcp = (uint16_t)(pl[p] | (pl[p + 1] << 8));
+        else if (tid == KAD_TAG_SOURCEUPORT && !tcp) tcp = (uint16_t)(pl[p] | (pl[p + 1] << 8));
+        p += 4;
+      } else if (typ == 0x08) {                /* u16 */
+        if (p + 2 > plen) break;
+        if (tid == KAD_TAG_SOURCEPORT && !tcp) tcp = (uint16_t)(pl[p] | (pl[p + 1] << 8));
+        else if (tid == KAD_TAG_SOURCEUPORT && !tcp) tcp = (uint16_t)(pl[p] | (pl[p + 1] << 8));
+        p += 2;
+      } else if (typ == 0x09) {                /* u8 */
+        if (p + 1 > plen) break;
+        p += 1;
+      } else if (typ == 0x07) {                /* bytes（u16 长度） */
+        if (p + 2 > plen) break;
+        uint16_t vl = (uint16_t)(pl[p] | (pl[p + 1] << 8));
+        p += 2;
+        if (p + vl > plen) break;
+        p += vl;
+      } else break;
+    }
+    if (!tcp || ip[0] == 0 || ip[0] == 255) continue;
+    pthread_mutex_lock(&k->lock);
+    int dup = 0;
+    for (size_t j = 0; j < k->nsrc; j++)
+      if (!memcmp(k->srcs[j].ip, ip, 4) && k->srcs[j].port == tcp) { dup = 1; break; }
+    if (!dup && k->nsrc < 64) {
+      memcpy(k->srcs[k->nsrc].ip, ip, 4);
+      k->srcs[k->nsrc].port = tcp;
+      k->nsrc++;
+    }
+    pthread_mutex_unlock(&k->lock);
+  }
+}
+
 /* ---------------- 对外动作 ---------------- */
 
 void kad_announce_self(void *handle) {
@@ -574,6 +636,12 @@ static void kad_handle_plain(kad_node *k, const uint8_t *data, size_t n, struct 
       off += 24;
     }
     pthread_mutex_unlock(&k->lock);
+  } else if (op == KAD_SEARCH_RES) {
+    if (k->verbose) {
+      logmsg("KAD SEARCH_RES %u 字节 来自 %s:%u", plen,
+             inet_ntoa(from->sin_addr), ntohs(from->sin_port));
+    }
+    kad_parse_src_res(k, pl, plen, from);
   } else if (op == KAD_SEARCH_SOURCE_REQ && plen >= 16) {
     uint8_t target[16];
     memcpy(target, pl, 16);
@@ -669,6 +737,54 @@ void *kad_node_start(int port, int verbose) {
   if (verbose) logmsg("KAD 引导节点 %d 个，UDP %d", got, port);
   pthread_create(&k->th, NULL, kad_thread, k);
   return k;
+}
+
+/* 按 info hash 搜索持有该文件的节点，返回 "ip:port" 逗号串 */
+size_t kad_search_sources(void *handle, const uint8_t hash[16], uint64_t size,
+                          int timeout_ms, char *out, size_t outlen) {
+  kad_node *k = handle;
+  if (!k || !out || outlen == 0) return 0;
+  out[0] = 0;
+  pthread_mutex_lock(&k->lock);
+  k->nsrc = 0;
+  pthread_mutex_unlock(&k->lock);
+
+  kad_contact near[16];
+  size_t nn = kad_find_node(k, hash, near, 8);
+  if (nn == 0) nn = kad_nearest(k, hash, near, 8);
+  if (nn > 6) nn = 6;
+
+  for (size_t i = 0; i < nn; i++) {
+    buf_t pl; buf_init(&pl);
+    buf_add(&pl, hash, 16);
+    uint16_t z = 0;
+    buf_add(&pl, &z, 2);
+    for (int b = 0; b < 8; b++) buf_addc(&pl, (char)((size >> (8 * b)) & 0xff));
+    kad_send_enc(k, KAD_SEARCH_SOURCE_REQ, pl.p, pl.len, &near[i].sa, near[i].id, 0);
+    buf_free(&pl);
+    int wait = timeout_ms / (int)nn;
+    if (wait < 500) wait = 500;
+    if (wait > 4000) wait = 4000;
+    sleep_ms(wait);
+  }
+
+  size_t n;
+  pthread_mutex_lock(&k->lock);
+  n = k->nsrc;
+  size_t used = 0;
+  for (size_t i = 0; i < n; i++) {
+    char item[32];
+    int len = snprintf(item, sizeof(item), "%u.%u.%u.%u:%u",
+                       k->srcs[i].ip[0], k->srcs[i].ip[1], k->srcs[i].ip[2], k->srcs[i].ip[3],
+                       k->srcs[i].port);
+    if (used + (size_t)len + 2 >= outlen) break;
+    if (used) { out[used++] = ','; }
+    memcpy(out + used, item, (size_t)len);
+    used += (size_t)len;
+    out[used] = 0;
+  }
+  pthread_mutex_unlock(&k->lock);
+  return used ? n : 0;
 }
 
 void kad_node_stop(void *handle) {

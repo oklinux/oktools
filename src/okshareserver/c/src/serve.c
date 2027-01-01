@@ -12,6 +12,7 @@ typedef struct {
   int okudp_punch;
   const char *announce, *bind_iface, *stun_server;
   int use_dht, use_kad, punch, use_utp, verbose;
+  int no_bt;
   int rescan_interval, reannounce_interval;
 } serve_opts;
 
@@ -194,7 +195,7 @@ int cmd_serve(int argc, char **argv) {
   o.bt_port = env_int("BT_PORT", 6881);
   o.ed2k_port = env_int("ED2K_PORT", 4662);
   o.kad_port = env_int("KAD_PORT", 4672);
-  o.okudp_port = env_int("OKUDP_PORT", 4665);
+  o.okudp_port = env_flag("NO_OKUDP", 0) ? -1 : env_int("OKUDP_PORT", 4665);
   o.okudp_rendezvous = env_str("OKUDP_RENDEZVOUS", "");
   o.okudp_trackers = env_str("OKUDP_TRACKERS", "");
   o.okudp_punch = !env_flag("OKUDP_NO_PUNCH", 0);
@@ -203,6 +204,7 @@ int cmd_serve(int argc, char **argv) {
   o.stun_server = env_str("STUN_SERVER", "");
   o.use_dht = !env_flag("NO_DHT", 0);
   o.use_kad = !env_flag("NO_KAD", 0);
+  o.no_bt = env_flag("NO_BT", 0);
   o.punch = !env_flag("NO_PUNCH", 0);
   o.use_utp = !env_flag("NO_UTP", 0);
   o.rescan_interval = env_int("RESCAN_INTERVAL", 300);
@@ -224,6 +226,7 @@ int cmd_serve(int argc, char **argv) {
     else if (!strcmp(a, "--bind-iface") && val) { o.bind_iface = val; i++; }
     else if (!strcmp(a, "--stun-server") && val) { o.stun_server = val; i++; }
     else if (!strcmp(a, "--no-dht")) o.use_dht = 0;
+    else if (!strcmp(a, "--no-bt")) o.no_bt = 1;
     else if (!strcmp(a, "--no-kad")) o.use_kad = 0;
     else if (!strcmp(a, "--no-punch")) o.punch = 0;
     else if (!strcmp(a, "--no-utp")) o.use_utp = 0;
@@ -246,12 +249,12 @@ int cmd_serve(int argc, char **argv) {
   memset(&sv, 0, sizeof(sv));
   sv.o = o;
 
-  refresh_torrents(&sv);
+  if (!o.no_bt) refresh_torrents(&sv);
   sv.ed = ed2k_pub_start(o.share_dir, o.ed2k_port, o.kad_port, o.use_kad, o.verbose);
   if (o.okudp_port >= 0)
     sv.okudp = okudp_share_start(o.share_dir, o.okudp_port, o.okudp_rendezvous,
                                  o.okudp_trackers, o.okudp_punch, o.verbose);
-  sync_bt_aliases(&sv);
+  if (!o.no_bt) sync_bt_aliases(&sv);
 
   double last_scan = now_mono(), last_ann = now_mono();
   while (!g_stop) {

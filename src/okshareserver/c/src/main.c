@@ -6,6 +6,7 @@
 #define DEFAULT_SHARE_DIR "/Home/upload"
 
 int cmd_serve(int argc, char **argv);
+int cmd_kad_search(int argc, char **argv);
 int cmd_rendezvous(int argc, char **argv);
 
 static int cmd_version(void) {
@@ -169,7 +170,7 @@ static int cmd_status(int argc, char **argv) {
 
 int main(int argc, char **argv) {
   if (argc < 2) {
-    fprintf(stderr, "用法: okshareserver {version|serve|rendezvous|gen-torrent|gen-ed2k|list|status} ...\n");
+    fprintf(stderr, "用法: okshareserver {version|serve|rendezvous|gen-torrent|gen-ed2k|list|status|kad-search} ...\n");
     return 2;
   }
   const char *cmd = argv[1];
@@ -182,6 +183,37 @@ int main(int argc, char **argv) {
   if (!strcmp(cmd, "status")) return cmd_status(rest_c, rest_v);
   if (!strcmp(cmd, "serve")) return cmd_serve(rest_c, rest_v);
   if (!strcmp(cmd, "rendezvous")) return cmd_rendezvous(rest_c, rest_v);
+  if (!strcmp(cmd, "kad-search")) return cmd_kad_search(rest_c, rest_v);
   fprintf(stderr, "未知命令: %s\n", cmd);
   return 2;
+}
+
+/* kad-search <ed2k-hash-hex> <size> [--port N] [--timeout 秒] */
+int cmd_kad_search(int argc, char **argv) {
+  const char *hex = NULL;
+  uint64_t size = 0;
+  int port = 4672, timeout = 15;
+  for (int i = 0; i < argc; i++) {
+    if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--timeout") && i + 1 < argc) timeout = atoi(argv[++i]);
+    else if (!hex && strlen(argv[i]) == 32) hex = argv[i];
+    else if (!size) size = strtoull(argv[i], NULL, 10);
+  }
+  if (!hex) { fprintf(stderr, "用法: kad-search <ed2k-hash-32位hex> <文件字节数> [--port N] [--timeout 秒]\n"); return 2; }
+  uint8_t hash[16];
+  for (int i = 0; i < 16; i++) {
+    unsigned v = 0;
+    if (sscanf(hex + i * 2, "%2x", &v) != 1) { fprintf(stderr, "哈希格式错误\n"); return 2; }
+    hash[i] = (uint8_t)v;
+  }
+  void *kad = kad_node_start(port, 1);
+  if (!kad) { fprintf(stderr, "KAD 启动失败（端口 %d）\n", port); return 1; }
+  kad_announce_self(kad);
+  sleep_ms(1500);
+  char out[2048];
+  size_t n = kad_search_sources(kad, hash, size, timeout * 1000, out, sizeof(out));
+  kad_node_stop(kad);
+  if (n && out[0]) { printf("%s\n", out); return 0; }
+  printf("\n");
+  return 1;
 }

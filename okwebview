@@ -2820,19 +2820,13 @@ def run_ed2k(link, out=None, threads=4, timeout=10, verbose=False,
             shared_path = os.path.join(share_dir, name)
             if os.path.abspath(shared_path) != os.path.abspath(path):
                 shutil.copy2(path, shared_path)
-            server = EdShareServer({}, tcp_port, kad, verbose)
-            info = server.add_file(shared_path, name)
-            if kad is not None and info is not None:
-                kad.publish_source(fhash, name, size)
-            if seed_secs > 0:
-                print('电驴共享中，继续做种 %d 秒（TCP %d / UDP %d）' % (
-                    seed_secs, tcp_port, kad_port))
-                t0s = time.time()
-                while time.time() - t0s < seed_secs:
-                    time.sleep(1)
-            server.close()
-            if kad is not None:
-                kad.close()
+            proc = _okss_share(share_dir, tcp_port, kad_port, verbose)
+            if proc is not None:
+                if seed_secs > 0:
+                    print('电驴共享中，继续做种 %d 秒（TCP %d / UDP %d）' % (
+                        seed_secs, tcp_port, kad_port))
+                    _okss_stop(proc, seed_secs)
+                _okss_stop(proc, 0)
         except Exception as e:
             if verbose:
                 print('  共享发布失败: %s' % e)
@@ -3914,155 +3908,59 @@ def ed2k_scan_share(root, verbose=False):
     return out
 
 
-class EdShareServer:
-    """最小 eD2K TCP 回传服务：应答 hello、文件状态、hashset、块请求。"""
+def _okss_bin():
+    """找 C 版 okshareserver 可执行文件。"""
+    cand = [os.environ.get('OKSS_BIN', ''), '/usr/bin/okshareserver',
+            '/usr/local/bin/okshareserver',
+            os.path.expanduser('~/repos/oktools/src/okshareserver/c/okshareserver'),
+            '/tmp/okss-jk9/bin/okshareserver']
+    for c in cand:
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return None
 
-    def __init__(self, catalog, tcp_port=4662, kad=None, verbose=False):
-        self.catalog = catalog
-        self.tcp_port = tcp_port
-        self.kad = kad
-        self.verbose = verbose
-        self.closed = False
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+
+def _okss_share(root, tcp_port=4662, kad_port=4672, verbose=False):
+    """用 C 版 okshareserver 的 serve 子命令共享目录（eD2K 回传 + KAD 发布源）。"""
+    exe = _okss_bin()
+    if not exe:
+        print('未找到 okshareserver 可执行文件（C 版），共享跳过')
+        return None
+    env = dict(os.environ)
+    env.update({'SHARE_DIR': root, 'ED2K_PORT': str(tcp_port), 'KAD_PORT': str(kad_port),
+                'NO_BT': '1', 'NO_OKUDP': '1', 'NO_DHT': '1'})
+    cmd = [exe, 'serve', '--dir', root, '--no-bt']
+    if verbose:
+        cmd.append('-v')
+    return subprocess.Popen(cmd, env=env)
+
+
+def _okss_stop(proc, secs=0):
+    if proc is None:
+        return
+    t0 = time.time()
+    while secs > 0 and time.time() - t0 < secs and proc.poll() is None:
+        time.sleep(1)
+    if proc.poll() is None:
+        proc.terminate()
         try:
-            self.sock.bind(('0.0.0.0', tcp_port))
-        except OSError:
-            self.sock.bind(('0.0.0.0', 0))
-        self.tcp_port = self.sock.getsockname()[1]
-        self.sock.listen(20)
-        self._thread = threading.Thread(target=self._accept)
-        self._thread.daemon = True
-        self._thread.start()
-
-    def add_file(self, path, name=None):
-        try:
-            h_hex, size, parts = ed2k_hash_file(path)
-            h = bytes.fromhex(h_hex)
-            name = name or os.path.basename(path)
-            self.catalog[h] = {
-                'path': path,
-                'name': name,
-                'size': size,
-                'parts': parts,
-            }
-            return self.catalog[h]
-        except Exception as e:
-            if self.verbose:
-                print('  加入共享失败 %s: %s' % (path, e))
-            return None
-
-    def _accept(self):
-        while not self.closed:
-            try:
-                conn, addr = self.sock.accept()
-            except OSError:
-                return
-            threading.Thread(target=self._serve, args=(conn, addr),
-                             daemon=True).start()
-
-    def _hello_answer(self):
-        tags = (_ed_tag_str(0x01, b'okwebview') +
-                _ed_tag_int(0x11, 0x3c) +
-                _ed_tag_int(0x0f, self.tcp_port))
-        return _ed_pkt(0x4c, os.urandom(16) +
-                       struct.pack('<I', 0x11223344) +
-                       struct.pack('<H', self.tcp_port) +
-                       struct.pack('<I', 1) + tags +
-                       struct.pack('<I', 0) + struct.pack('<H', 0))
-
-    def _serve(self, conn, addr):
-        conn.settimeout(30)
-        ed = _EdSocket(conn)
-        try:
-            while not self.closed:
-                proto, op, pl = ed.recv_pkt(30)
-                if proto == 0xe3:
-                    if op == 0x01:
-                        conn.sendall(self._hello_answer())
-                    elif op in (0x58, 0x4f, 0x51, 0x54) and len(pl) >= 16:
-                        h = pl[:16]
-                        info = self.catalog.get(h)
-                        if info is None:
-                            conn.sendall(_ed_pkt(0x48, h))
-                            continue
-                        if op == 0x58:
-                            nb = info['name'].encode('utf-8', 'replace')
-                            conn.sendall(_ed_pkt(0x59, h +
-                                                 struct.pack('<I', len(nb)) + nb))
-                        elif op == 0x4f:
-                            nparts = len(info['parts'])
-                            bitlen = (nparts + 7) // 8
-                            bits = b'\xff' * bitlen
-                            if nparts % 8:
-                                bits = bits[:-1] + bytes(
-                                    [bits[-1] & ((1 << (nparts % 8)) - 1)])
-                            conn.sendall(_ed_pkt(0x50, h +
-                                                 struct.pack('<H', nparts) + bits))
-                        elif op == 0x51:
-                            conn.sendall(_ed_pkt(0x52,
-                                                 struct.pack('<H', len(info['parts'])) +
-                                                 b''.join(info['parts'])))
-                        elif op == 0x54:
-                            conn.sendall(_ed_pkt(0x55, b''))
-                    elif op == 0x47 and len(pl) >= 40:
-                        h = pl[:16]
-                        info = self.catalog.get(h)
-                        if info is None:
-                            continue
-                        starts = struct.unpack('<III', pl[16:28])
-                        ends = struct.unpack('<III', pl[28:40])
-                        for a, b in zip(starts, ends):
-                            if a >= b or b > info['size']:
-                                continue
-                            with open(info['path'], 'rb') as rf:
-                                rf.seek(a)
-                                data = rf.read(b - a)
-                            if len(data) != b - a:
-                                continue
-                            conn.sendall(_ed_pkt(0x46, h +
-                                                 struct.pack('<I', a) +
-                                                 struct.pack('<I', b) + data))
-                elif proto == 0xc5 and op == 0x01:
-                    conn.sendall(b'\xc5' + struct.pack('<I', 1) + b'\x02')
+            proc.wait(timeout=5)
         except Exception:
-            pass
-        finally:
-            try:
-                conn.close()
-            except OSError:
-                pass
-
-    def close(self):
-        self.closed = True
-        try:
-            self.sock.close()
-        except OSError:
-            pass
+            proc.kill()
 
 
 def run_ed2k_share(root, tcp_port=4662, kad_port=4672, serve_secs=0,
                    verbose=False):
-    """扫描本地目录，计算电驴哈希并通过 KAD 发布源。"""
-    server = EdShareServer({}, tcp_port, None, verbose)
-    for p in ed2k_scan_share(root, verbose):
-        server.add_file(p)
-    kad = None
+    """扫描本地目录，交给 C 版 okshareserver 共享并通过 KAD 发布源。"""
+    files = list(ed2k_scan_share(root, verbose))
+    proc = _okss_share(root, tcp_port, kad_port, verbose)
+    if proc is None:
+        return False
     try:
-        kad = EdKadNode(server.tcp_port, kad_port, verbose)
-        kad.bootstrap()
-        for h, info in server.catalog.items():
-            kad.publish_source(h.hex(), info['name'], info['size'])
-        print('共享 %d 个文件，TCP %d / UDP %d' % (
-            len(server.catalog), server.tcp_port, kad.udp_port))
-        if serve_secs > 0:
-            t0 = time.time()
-            while time.time() - t0 < serve_secs:
-                time.sleep(1)
+        print('共享 %d 个文件，TCP %d / UDP %d' % (len(files), tcp_port, kad_port))
+        _okss_stop(proc, serve_secs)
     finally:
-        server.close()
-        if kad is not None:
-            kad.close()
+        _okss_stop(proc, 0)
     return True
 
 

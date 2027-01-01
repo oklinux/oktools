@@ -233,6 +233,8 @@ void *kad_node_start(int port, int verbose);
 void kad_announce_self(void *handle);
 void kad_publish_all(void *handle);
 void kad_add_file(void *handle, const uint8_t hash[16], uint64_t size, const char *name);
+size_t kad_search_sources(void *handle, const uint8_t hash[16], uint64_t size,
+                          int timeout_ms, char *out, size_t outlen);
 void kad_node_stop(void *handle);
 
 /* uTP（utp.c）：可靠字节流，BT 会话直接跑在其上 */

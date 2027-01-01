@@ -348,7 +348,10 @@ static void *ed_publish_thread(void *arg) {
   while (!p->stop) {
     if (p->kad) {
       kad_announce_self(p->kad);
-      if (iter > 0) kad_publish_all(p->kad);
+      /* 首次宣告后等一轮 HELLO 往返，让路由表有可用节点，紧接着发布一次，
+         不必等第二个 90 秒周期（Python 版也是引导后立刻发布） */
+      if (iter == 0) for (int k = 0; k < 20 && !p->stop; k++) sleep_ms(500);
+      kad_publish_all(p->kad);
     }
     iter++;
     for (int k = 0; k < 180 && !p->stop; k++) sleep_ms(500);
