@@ -17,7 +17,7 @@ othertools/
 ```
 
 根目录下的都是单文件成品：okgnb、okwebview 这类把自己要用的源码/二进制内嵌在
-脚本里，拷贝即用。`src/` 只放需要整目录维护的多文件源码（okrp、okwsh 打包）。
+脚本里，拷贝即用；C 实现的工具另产 `<工具>-install-<版本>` 安装包（内嵌 C 源码、目标机现场编译，见下节规范）。`src/` 只放需要整目录维护的多文件源码（okrp、okwsh 打包）。
 `others/` 放的是绑死某台机器、不出包也不进 deb/rpm 流程的脚本。
 
 ## deb / rpm 规范化打包
@@ -28,6 +28,7 @@ othertools/
 packaging/
 ├── build-deb.sh        dpkg-deb 直接组包，产物放仓库根 deb/，不依赖 debhelper
 ├── build-rpm.sh        rpmbuild 组包，产物放仓库根 rpm/（需安装 rpm-build）
+├── build-install.sh    生成单文件安装包 <工具>-install-<版本>（okrp 风格，见下节）
 ├── <工具>.spec         RPM spec（noarch）
 ├── <工具>.1            man 手册
 ├── copyright           MIT 版权信息
@@ -41,6 +42,22 @@ packaging/
 - 配置文件（`/etc/okautorun`、`/etc/noip.cnf`、`/etc/okwsh/config.json`、`/etc/okwebip.conf`、`/etc/okshareserver.conf`）登记为 conffile（RPM 用 `%config(noreplace)`），升级不覆盖用户修改。
 - 版本号：`okgnb` 1.5.0.c、`okrp` 0.9.42、`okwsh` 0.5.7、`okshareserver` 0.1.23、`okwebview` 0.4.7、`okpkg` 0.1.1，其余无版本字段的工具统一从 0.1.0 起。
 - 已构建好的全架构 deb 直接放在仓库根 `deb/` 目录；`slack/` 放 Slackware 的 txz，由 `okpkg convert` 在 Slackware 上生成；仓库里不堆历史版本（当前这批旧包已清空，需要时重新生成）。
+
+## 单文件安装包（okrp 风格）规范
+
+C 实现的工具一律额外产出一个单文件安装包，参照 `okrp`（`okrp-install-0.9.42`）。这条是打包硬规范，新工具按此落地，老工具改造时同样按此收口。
+
+产物：仓库根下 `<工具>-install-<版本>`，一个 POSIX sh 脚本，前段是安装逻辑，`__PAYLOAD_BELOW__` 之后是 `base64(tar.gz(源码目录))`。
+
+- **包内只有源码**：`Makefile` + `include/` + `src/` + 配置模板 + 服务模板，不放编译产物、不放 `.o`、不放解释器脚本。目标机现场 `make -B` 编译，生成日志落到临时目录，编译失败只回显尾 20 行。
+- **零解释器运行时**：编译产物只链 `libc` 与必要的系统库（如 zlib），目标机不要求 python3 或任何解释器；脚本自身只用 POSIX sh + `awk`/`tail`/`base64`/`tar`。
+- **统一子命令**：`build`（编译+安装+装服务+启动）、`remove`（停服务、删单元、删二进制，保留配置），选项 `--prefix DIR`、`--no-start`、`--purge`（`remove` 时连配置一起删）。
+- **权限分层**：root 装到 `/usr/local`（或 `--prefix`），配置写 `/etc/<工具>.conf`（已存在则保留），man 进 `/usr/share/man/man1`，优先装 systemd 单元，无 systemd 时落 SysV 脚本并建 `/etc/rc2..5.d/S99<工具>` 链接；非 root 装到 `$HOME/.local`，配置与 man 收到 `$PREFIX` 下，不碰 `/etc`、不装服务。
+- **版本一处定义**：脚本头部 `VERSION="<版本>"`，与 `<工具> version` 输出、deb/rpm 版本号一致；同一份源码同时供 deb、rpm、单文件包三处打包，不各写一套。
+- **生成脚本固定位置**：`src/<工具>/packaging/build-install.sh [版本号]`，在仓库根生成安装包；包内布局以 `Makefile` 在顶层能直接 `make` 为准。
+- **验收标准**：`build --prefix <临时目录> --no-start` 能编译通过，`<PREFIX>/bin/<工具> version` 与包内 `VERSION` 一致，实跑一次真实协议交互（如 BT 握手取块、端口监听），再 `remove --purge` 能把安装痕迹清干净。
+
+当前落实：`okrp`（源 `src/okrp/`，成品 `okrp`）、`okshareserver`（源 `src/okshareserver/c/`，成品 `okshareserver-install-0.1.23`，生成脚本 `src/okshareserver/packaging/build-install.sh`）。deb / rpm 与单文件包并存：有包管理的机器走 deb/rpm，裸机或临时机器直接拷单文件包现场编译。
 
 ## 工具一览
 
