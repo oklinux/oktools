@@ -65,6 +65,9 @@ typedef struct kad_node {
   size_t nfound;
   struct { uint8_t ip[4]; uint16_t port; } srcs[64];
   size_t nsrc;
+  /* 谁要：向我查询 SEARCH_SOURCE 的对端（源地址=它自己真实打开的地址） */
+  struct { uint8_t hash[16]; struct sockaddr_in sa; double seen; } want[64];
+  size_t nwant;
 } kad_node;
 
 /* ---------------- 标签与包 ---------------- */
@@ -645,6 +648,20 @@ static void kad_handle_plain(kad_node *k, const uint8_t *data, size_t n, struct 
   } else if (op == KAD_SEARCH_SOURCE_REQ && plen >= 16) {
     uint8_t target[16];
     memcpy(target, pl, 16);
+    /* 先登记“谁要”，再决定回不回：这就是服务端监视的入口 */
+    pthread_mutex_lock(&k->lock);
+    int dup = 0;
+    for (size_t w = 0; w < k->nwant; w++)
+      if (!memcmp(k->want[w].hash, target, 16) &&
+          k->want[w].sa.sin_addr.s_addr == from->sin_addr.s_addr &&
+          k->want[w].sa.sin_port == from->sin_port) { k->want[w].seen = now_mono(); dup = 1; break; }
+    if (!dup && k->nwant < 64) {
+      memcpy(k->want[k->nwant].hash, target, 16);
+      k->want[k->nwant].sa = *from;
+      k->want[k->nwant].seen = now_mono();
+      k->nwant++;
+    }
+    pthread_mutex_unlock(&k->lock);
     int have = 0;
     pthread_mutex_lock(&k->lock);
     for (size_t i = 0; i < k->nfiles; i++)
@@ -799,4 +816,26 @@ void kad_node_stop(void *handle) {
   free(k->contacts);
   pthread_mutex_destroy(&k->lock);
   free(k);
+}
+
+/* 取“谁要”列表（按文件哈希）：返回 "ip:port,..." */
+size_t kad_get_wanters(void *handle, const uint8_t hash[16], char *out, size_t outlen) {
+  kad_node *k = handle;
+  if (!k || !out || outlen == 0) return 0;
+  out[0] = 0;
+  size_t used = 0, cnt = 0;
+  pthread_mutex_lock(&k->lock);
+  for (size_t i = 0; i < k->nwant; i++) {
+    if (memcmp(k->want[i].hash, hash, 16)) continue;
+    char item[32];
+    const uint8_t *b4 = (const uint8_t *)&k->want[i].sa.sin_addr.s_addr;
+    int len = snprintf(item, sizeof(item), "%u.%u.%u.%u:%u", b4[0], b4[1], b4[2], b4[3],
+                       ntohs(k->want[i].sa.sin_port));
+    if (used + (size_t)len + 2 >= outlen) break;
+    if (used) out[used++] = ',';
+    memcpy(out + used, item, (size_t)len);
+    used += (size_t)len; out[used] = 0; cnt++;
+  }
+  pthread_mutex_unlock(&k->lock);
+  return cnt;
 }

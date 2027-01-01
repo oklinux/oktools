@@ -2,6 +2,9 @@
  * serve 与 rendezvous 见 httpshare.c / okudp.c
  */
 #include "okss.h"
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 #define DEFAULT_SHARE_DIR "/Home/upload"
 
@@ -169,6 +172,12 @@ static int cmd_status(int argc, char **argv) {
 }
 
 int main(int argc, char **argv) {
+  /* 内存占用控制：限制每线程 arena 数，避免多线程小分配把堆撑到几十 MB */
+#ifdef __GLIBC__
+  mallopt(M_ARENA_MAX, 2);
+  mallopt(M_TRIM_THRESHOLD, 256 * 1024);
+  mallopt(M_MMAP_THRESHOLD, 256 * 1024);
+#endif
   if (argc < 2) {
     fprintf(stderr, "用法: okshareserver {version|serve|rendezvous|gen-torrent|gen-ed2k|list|status|kad-search} ...\n");
     return 2;

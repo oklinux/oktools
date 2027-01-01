@@ -2,6 +2,12 @@
 #include "okss.h"
 #include <signal.h>
 #include <sys/stat.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <arpa/inet.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 #define DEFAULT_SHARE_DIR "/Home/upload"
 
@@ -15,6 +21,31 @@ typedef struct {
   int no_bt;
   int rescan_interval, reannounce_interval;
 } serve_opts;
+
+
+/* 本机是否直接持有公网 IPv4：是就不需要“谁要”（来访方直接可连，不必打洞区 count 其地址） */
+static int local_has_public_ipv4(void) {
+  const char *force = getenv("OKSS_FORCE_PUBLIC");   /* 运维强制：1=按公网处理（关“谁要”），0=按私网处理 */
+  if (force && *force) return atoi(force) != 0;
+  struct ifaddrs *ifs = NULL;
+  if (getifaddrs(&ifs) != 0) return 0;
+  int pub = 0;
+  for (struct ifaddrs *i = ifs; i && !pub; i = i->ifa_next) {
+    if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET) continue;
+    if (!(i->ifa_flags & IFF_UP)) continue;
+    uint32_t a = ntohl(((struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr);
+    if ((a >> 24) == 0 || (a >> 24) == 127) continue;                 /* 0/8, 127/8 */
+    if ((a >> 24) == 10) continue;                                    /* 10/8 */
+    if ((a >> 20) == 0xAC1) continue;                                  /* 172.16/12 */
+    if ((a >> 16) == 0xC0A8) continue;                                 /* 192.168/16 */
+    if ((a >> 16) == 0xA9FE) continue;                                 /* 169.254/16 */
+    if ((a >> 22) == 0x191) continue;                                  /* 100.64/10 CGNAT */
+    if ((a >> 24) >= 224) continue;                                    /* 组播/保留 */
+    pub = 1;
+  }
+  freeifaddrs(ifs);
+  return pub;
+}
 
 static volatile sig_atomic_t g_stop = 0;
 static void on_signal(int sig) { (void)sig; g_stop = 1; }
@@ -256,10 +287,105 @@ int cmd_serve(int argc, char **argv) {
                                  o.okudp_trackers, o.okudp_punch, o.verbose);
   if (!o.no_bt) sync_bt_aliases(&sv);
 
-  double last_scan = now_mono(), last_ann = now_mono();
+  double last_scan = now_mono(), last_ann = now_mono(), last_kad = 0.0, last_trim = now_mono();
   while (!g_stop) {
     for (int k = 0; k < 10 && !g_stop; k++) sleep_ms(100);
     double now = now_mono();
+#ifdef __GLIBC__
+    if (now - last_trim >= 60.0) { last_trim = now; malloc_trim(0); }   /* 归还已释放的大块，压住堆高水位 */
+#endif
+    /* 三通道监视：tracker（okudp 内部读应答）+ DHT（本节点 peers 表）+ KAD（查源）
+       任何通道学到的客户端地址都变成打洞目标，服务端先打过去，才能进端口受限型 NAT */
+    if (sv.okudp && now - last_kad >= 20.0) {
+      last_kad = now;
+      void *kadh = sv.ed ? ed2k_pub_kad(sv.ed) : NULL;
+      void *dhth = sv.nseeder ? bt_seeder_dht(sv.seeders[0]) : NULL;
+      int tport = env_int("OKUDP_TARGET_PORT", 4665);
+      size_t nf = sv.ed ? ed2k_pub_file_count(sv.ed) : 0;
+      int nadd = 0, nkad = 0, ndht = 0;
+      for (size_t i = 0; i < nf; i++) {
+        uint8_t h16[16]; uint64_t sz = 0;
+        if (ed2k_pub_file_at(sv.ed, i, h16, &sz) != 0) continue;
+        char src[1024];
+        /* KAD：返回的是客户端的 eD2K 端口，另按 okudp 端口各试一次 */
+        if (kadh && kad_search_sources(kadh, h16, sz, 1500, src, sizeof(src)) > 0) {
+          char *save = NULL;
+          for (char *t = strtok_r(src, ",", &save); t; t = strtok_r(NULL, ",", &save)) {
+            char *colon = strrchr(t, ':');
+            if (!colon) continue;
+            *colon = 0;
+            unsigned ip = inet_addr(t);
+            if (ip == INADDR_NONE || ip == 0xffffffffu) continue;
+            okudp_share_add_target(sv.okudp, ip, (unsigned short)tport, 1);
+            nadd++; nkad++;
+          }
+        }
+        /* DHT：键与 tracker 通告一致 sha1("okudp/1:"+文件哈希)，端口取客户端通告值 */
+        buf_t kb; buf_init(&kb);
+        buf_addstr(&kb, "okudp/1:");
+        buf_add(&kb, h16, 16);
+        uint8_t ih20[20];
+        sha1_buf(kb.p, kb.len, ih20);
+        buf_free(&kb);
+        if (dhth && dht_get_peers(dhth, ih20, src, sizeof(src)) > 0) {
+          char *save = NULL;
+          for (char *t = strtok_r(src, ",", &save); t; t = strtok_r(NULL, ",", &save)) {
+            char *colon = strrchr(t, ':');
+            if (!colon) continue;
+            int pt = atoi(colon + 1);
+            *colon = 0;
+            unsigned ip = inet_addr(t);
+            if (ip == INADDR_NONE || ip == 0xffffffffu) continue;
+            okudp_share_add_target(sv.okudp, ip, (unsigned short)(pt > 0 ? pt : tport), 2);
+            nadd++; ndht++;
+          }
+        }
+      }
+      /* 谁要：KAD/DHT 上向我查询该文件的对端，源地址就是它自己，先打过去把门打开 */
+      int nwant = 0;
+      /* 公网/1:1 直连 → 关闭“谁要”；OKSS_FORCE_PUBLIC=0 可整体按私网处理（运维用） */
+      const char *fp = getenv("OKSS_FORCE_PUBLIC");
+      int want_on;
+      if (fp && *fp) want_on = atoi(fp) == 0;
+      else want_on = !(local_has_public_ipv4() || okudp_share_is_direct(sv.okudp));
+      for (size_t i = 0; i < nf; i++) {
+        uint8_t h16[16]; uint64_t sz = 0;
+        if (ed2k_pub_file_at(sv.ed, i, h16, &sz) != 0) continue;
+        char src[1024];
+        if (want_on && kadh && kad_get_wanters(kadh, h16, src, sizeof(src)) > 0) {
+          char *save = NULL;
+          for (char *t = strtok_r(src, ",", &save); t; t = strtok_r(NULL, ",", &save)) {
+            char *colon = strrchr(t, ':'); if (!colon) continue;
+            int pt = atoi(colon + 1); *colon = 0;
+            unsigned ip = inet_addr(t);
+            if (ip == INADDR_NONE || ip == 0xffffffffu) continue;
+            okudp_share_add_target(sv.okudp, ip, (unsigned short)(pt > 0 ? pt : tport), 2);
+            okudp_share_add_target(sv.okudp, ip, (unsigned short)tport, 1);
+            nwant++;
+          }
+        }
+        buf_t kb; buf_init(&kb);
+        buf_addstr(&kb, "okudp/1:"); buf_add(&kb, h16, 16);
+        uint8_t ih20[20]; sha1_buf(kb.p, kb.len, ih20); buf_free(&kb);
+        if (want_on && dhth && dht_get_wanters(dhth, ih20, src, sizeof(src)) > 0) {
+          char *save = NULL;
+          for (char *t = strtok_r(src, ",", &save); t; t = strtok_r(NULL, ",", &save)) {
+            char *colon = strrchr(t, ':'); if (!colon) continue;
+            int pt = atoi(colon + 1); *colon = 0;
+            unsigned ip = inet_addr(t);
+            if (ip == INADDR_NONE || ip == 0xffffffffu) continue;
+            okudp_share_add_target(sv.okudp, ip, (unsigned short)(pt > 0 ? pt : tport), 2);
+            okudp_share_add_target(sv.okudp, ip, (unsigned short)tport, 1);
+            nwant++;
+          }
+        }
+      }
+      char wantbuf[48];
+      if (want_on) snprintf(wantbuf, sizeof(wantbuf), "%d 来访", nwant);
+      else snprintf(wantbuf, sizeof(wantbuf), "已关闭(本机公网)");
+      logmsg("三通道监视: 扫描 %zu 个文件 | tracker(优先) %d 对端 | 我有→KAD %d 源/DHT %d 对端 | 谁要→%s",
+             nf, okudp_share_tracker_peers(sv.okudp), nkad, ndht, wantbuf);
+    }
     if (now - last_scan >= o.rescan_interval) {
       refresh_torrents(&sv);
       if (sv.ed) ed2k_pub_refresh(sv.ed);

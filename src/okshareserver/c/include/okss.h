@@ -192,6 +192,7 @@ void bt_seeder_reannounce(bt_seeder *s);
 void bt_seeder_close(bt_seeder *s);
 const char *bt_seeder_name(bt_seeder *s);
 const uint8_t *bt_seeder_infohash(bt_seeder *s);
+void *bt_seeder_dht(bt_seeder *s);
 /* 做种文件列表（rel 为相对共享根路径），供 OKUDP 别名映射 */
 typedef struct { const char *rel; const char *path; uint64_t size; } bt_disk_file;
 size_t bt_seeder_file_count(bt_seeder *s);
@@ -205,6 +206,8 @@ void ed2k_pub_refresh(ed2k_pub *p);      /* 重新扫描共享目录 */
 void ed2k_pub_republish(ed2k_pub *p);    /* 重宣告 */
 void ed2k_pub_close(ed2k_pub *p);
 int ed2k_pub_file_count(ed2k_pub *p);
+void *ed2k_pub_kad(ed2k_pub *p);
+int ed2k_pub_file_at(ed2k_pub *p, size_t i, uint8_t hash[16], uint64_t *size);
 
 typedef struct okudp_share okudp_share;
 okudp_share *okudp_share_start(const char *share_dir, int port,
@@ -212,6 +215,10 @@ okudp_share *okudp_share_start(const char *share_dir, int port,
                                int punch, int verbose);
 void okudp_share_close(okudp_share *s);
 void okudp_share_refresh(okudp_share *s);
+int okudp_share_tracker_peers(okudp_share *s);
+int okudp_share_is_direct(okudp_share *s);
+void okudp_share_add_target(okudp_share *s, unsigned ip_host, unsigned short port, int pri);
+
 int okudp_share_file_count(okudp_share *s);
 /* BT 文件走 OKUDP 的别名键：sha1("okudp-bt/1:"+infohash+0+rel)[:16] */
 void okudp_share_add_bt_alias(okudp_share *s, const uint8_t infohash[20], const char *rel,
@@ -226,6 +233,8 @@ void okudp_rv_close(okudp_rv *rv);
 /* DHT（dht.c） */
 void *dht_node_start(const uint8_t infohash[20], int port, int verbose);
 void dht_seeder_announce(void *handle);
+size_t dht_get_peers(void *handle, const uint8_t ih[20], char *out, size_t outlen);
+size_t dht_get_wanters(void *handle, const uint8_t ih[20], char *out, size_t outlen);
 void dht_node_stop(void *handle);
 
 /* KAD（kad.c） */
@@ -233,6 +242,7 @@ void *kad_node_start(int port, int verbose);
 void kad_announce_self(void *handle);
 void kad_publish_all(void *handle);
 void kad_add_file(void *handle, const uint8_t hash[16], uint64_t size, const char *name);
+size_t kad_get_wanters(void *handle, const uint8_t hash[16], char *out, size_t outlen);
 size_t kad_search_sources(void *handle, const uint8_t hash[16], uint64_t size,
                           int timeout_ms, char *out, size_t outlen);
 void kad_node_stop(void *handle);

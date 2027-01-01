@@ -5,6 +5,7 @@
  *   'OKR1' + type u8 + payload（信令）
  */
 #include "okss.h"
+#include <sys/stat.h>
 
 #define OKUDP_MAGIC "OKU1"
 #define OKUDP_HELLO 1
@@ -119,7 +120,7 @@ struct okudp_share {
   uint32_t key;
   int has_mapped;
   struct sockaddr_in mapped;
-  struct { struct sockaddr_in a; double exp; } targets[32];
+  struct { struct sockaddr_in a; double exp; int pri; } targets[32];   /* pri: 0=tracker 1=KAD 2=DHT 3=其它 */
   int ntargets;
   okudp_pend pend[32];
   int nstun_idx;
@@ -128,6 +129,10 @@ struct okudp_share {
   uint8_t stun_tid[12];
   int have_tid;
   int cycle_mapped_ok;
+  int announced_once;
+  int tr_peers;
+  int direct_public;
+  double probe_next;   /* 目标探测限速：每 5 秒最多一轮，防止收包触发反射式放大 */   /* STUN 映射端口 == 本地端口，视为可直连（公网） */        /* 最近一次 tracker 应答给出的对端数（“谁要/谁有”的优先来源） */
 };
 
 /* ---------------- 小工具 ---------------- */
@@ -192,25 +197,75 @@ static void file_free(okudp_file *f) {
   memset(f, 0, sizeof(*f));
 }
 
+/* 扫描缓存：按 (路径, mtime, 大小) 复用哈希与分片哈希，避免每轮重复整份计算 */
+typedef struct {
+  char *path;
+  long mt;
+  long long size;
+  uint8_t hash[16];
+  uint8_t *parts;
+  size_t nparts;
+} scan_cache_ent;
+static scan_cache_ent *g_sc = NULL;
+static size_t g_nsc = 0;
+static pthread_mutex_t g_sc_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static scan_cache_ent *sc_find(const char *path, long mt, long long size) {
+  for (size_t i = 0; i < g_nsc; i++)
+    if (g_sc[i].mt == mt && g_sc[i].size == size && !strcmp(g_sc[i].path, path)) return &g_sc[i];
+  return NULL;
+}
+
+static void sc_put(const char *path, long mt, long long size, const uint8_t hash[16],
+                   const uint8_t *parts, size_t nparts) {
+  scan_cache_ent *e = xrealloc(g_sc, (g_nsc + 1) * sizeof(*g_sc));
+  g_sc = e;
+  e = &g_sc[g_nsc++];
+  memset(e, 0, sizeof(*e));
+  e->path = xstrdup(path);
+  e->mt = mt;
+  e->size = size;
+  memcpy(e->hash, hash, 16);
+  e->nparts = nparts;
+  if (nparts) { e->parts = xmalloc(nparts * 16); memcpy(e->parts, parts, nparts * 16); }
+}
+
 static void okudp_scan(okudp_share *s) {
   file_list fl;
   if (collect_files(s->share_dir, &fl) != 0) return;
-  pthread_mutex_lock(&s->lock);
-  for (size_t i = 0; i < s->nfiles; i++) file_free(&s->files[i]);
-  s->nfiles = 0;
+  okudp_file *nf = NULL;
+  size_t nn = 0, ncap = 0;
   for (size_t i = 0; i < fl.n; i++) {
     size_t rl = strlen(fl.v[i].rel);
     if (rl > 8 && !strcasecmp(fl.v[i].rel + rl - 8, ".torrent")) continue;
+    struct stat st;
+    if (stat(fl.v[i].path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
     uint8_t hash[16];
     uint64_t size = 0;
     uint8_t *parts = NULL;
     size_t nparts = 0;
-    if (ed2k_hash_file_parts(fl.v[i].path, hash, &size, &parts, &nparts) != 0) continue;
-    if (s->nfiles == s->cap) {
-      s->cap = s->cap ? s->cap * 2 : 16;
-      s->files = xrealloc(s->files, s->cap * sizeof(okudp_file));
+    pthread_mutex_lock(&g_sc_lock);
+    scan_cache_ent *hit = sc_find(fl.v[i].path, (long)st.st_mtime, (long long)st.st_size);
+    if (hit) {
+      memcpy(hash, hit->hash, 16);
+      size = (uint64_t)hit->size;
+      nparts = hit->nparts;
+      if (nparts) { parts = xmalloc(nparts * 16); memcpy(parts, hit->parts, nparts * 16); }
+      pthread_mutex_unlock(&g_sc_lock);
+    } else {
+      pthread_mutex_unlock(&g_sc_lock);
+      /* 慢操作放锁外做，算完再进缓存 */
+      if (ed2k_hash_file_parts(fl.v[i].path, hash, &size, &parts, &nparts) != 0) continue;
+      pthread_mutex_lock(&g_sc_lock);
+      sc_put(fl.v[i].path, (long)st.st_mtime, (long long)st.st_size, hash, parts, nparts);
+      pthread_mutex_unlock(&g_sc_lock);
     }
-    okudp_file *f = &s->files[s->nfiles++];
+    if (nn == ncap) {
+      ncap = ncap ? ncap * 2 : 16;
+      nf = xrealloc(nf, ncap * sizeof(okudp_file));
+    }
+    okudp_file *f = &nf[nn++];
+    memset(f, 0, sizeof(*f));
     memcpy(f->key, hash, 16);
     f->path = xstrdup(fl.v[i].path);
     f->name = xstrdup(fl.v[i].rel);
@@ -218,8 +273,15 @@ static void okudp_scan(okudp_share *s) {
     f->parts = parts;
     f->nparts = nparts;
   }
-  pthread_mutex_unlock(&s->lock);
   file_list_free(&fl);
+  /* 只在替换表的瞬间持锁，扫描/哈希全部在锁外完成 */
+  pthread_mutex_lock(&s->lock);
+  for (size_t i = 0; i < s->nfiles; i++) file_free(&s->files[i]);
+  free(s->files);
+  s->files = nf;
+  s->nfiles = nn;
+  s->cap = ncap;
+  pthread_mutex_unlock(&s->lock);
 }
 
 /* BT 文件别名键：sha1("okudp-bt/1:"+infohash+0+rel)[:16] */
@@ -575,7 +637,32 @@ static void punch_probe(okudp_share *s, const struct sockaddr_in *to) {
   okudp_send_pl(s, OKUDP_PUNCH, 0, 0, NULL, 0, to);
 }
 
-static void punch_targets_add(okudp_share *s, const struct sockaddr_in *a) {
+static void punch_targets_add_locked(okudp_share *s, const struct sockaddr_in *a, int pri);
+
+static void punch_targets_add(okudp_share *s, const struct sockaddr_in *a, int pri) {
+  if (s->has_mapped && a->sin_addr.s_addr == s->mapped.sin_addr.s_addr &&
+      a->sin_port == s->mapped.sin_port)
+    return;
+  double now = now_mono();
+  for (int i = 0; i < s->ntargets; i++)
+    if (s->targets[i].a.sin_addr.s_addr == a->sin_addr.s_addr &&
+        s->targets[i].a.sin_port == a->sin_port) {
+      s->targets[i].exp = now + 180.0;
+      if (pri < s->targets[i].pri) s->targets[i].pri = pri;
+      return;
+    }
+  if (s->ntargets == 32) {
+    for (int i = 0; i < 31; i++) s->targets[i] = s->targets[i + 1];
+    s->ntargets = 31;
+  }
+  s->targets[s->ntargets].a = *a;
+  s->targets[s->ntargets].exp = now + 60.0;
+  s->targets[s->ntargets].pri = pri;
+  s->ntargets++;
+  for (int k = 0; k < 3; k++) punch_probe(s, a);
+}
+
+static void punch_targets_add_locked(okudp_share *s, const struct sockaddr_in *a, int pri) {
   if (s->has_mapped && a->sin_addr.s_addr == s->mapped.sin_addr.s_addr &&
       a->sin_port == s->mapped.sin_port)
     return;
@@ -722,14 +809,27 @@ static void punch_tick(okudp_share *s) {
     s->cycle_mapped_ok = 0;
     stun_send(s);
   }
+  /* 先清过期，再按优先级探测：tracker 源（pri=0）优先，其次 KAD、DHT */
   for (int i = 0; i < s->ntargets;) {
     if (s->targets[i].exp < now) {
       for (int j = i; j < s->ntargets - 1; j++) s->targets[j] = s->targets[j + 1];
       s->ntargets--;
       continue;
     }
-    punch_probe(s, &s->targets[i].a);
     i++;
+  }
+  if (now >= s->probe_next) {
+    s->probe_next = now + 5.0;
+    const char *pv = getenv("OKSS_PRI_PROBE");
+    if (pv && !strcmp(pv, "0")) {
+      /* 回退模式：单遍按加入顺序探测（旧行为，用于定位问题） */
+      for (int i = 0; i < s->ntargets; i++) punch_probe(s, &s->targets[i].a);
+    } else {
+      for (int pass = 0; pass <= 3; pass++)
+        for (int i = 0; i < s->ntargets; i++)
+          if ((s->targets[i].pri > 3 ? 3 : s->targets[i].pri) == pass)
+            punch_probe(s, &s->targets[i].a);
+    }
   }
 }
 
@@ -741,6 +841,8 @@ static void punch_on_datagram(okudp_share *s, const uint8_t *d, size_t n) {
         s->mapped = m;
         s->has_mapped = 1;
         s->cycle_mapped_ok = 1;
+        /* 映射端口==本地端口 → 1:1 NAT，客户端可直接连进来，不需要“谁要” */
+        s->direct_public = (ntohs(m.sin_port) == (unsigned short)s->port);
         s->have_tid = 0;
         vlog("OKUDP STUN 映射: %s:%d", inet_ntoa(m.sin_addr), ntohs(m.sin_port));
         after_mapped(s);
@@ -777,7 +879,8 @@ static void punch_on_datagram(okudp_share *s, const uint8_t *d, size_t n) {
       buf_add(&b, keys[i], 16);
       sha1_buf(b.p, b.len, a->ih);
       buf_free(&b);
-      a->event = 2;
+      a->event = s->announced_once ? 0 : 2;   /* 只有首个周期用 started，之后用 none，避免 tracker 反复当新会话 */
+      s->announced_once = 1;
       a->port = ntohs(s->mapped.sin_port);
       pend_send(s, a);
     }
@@ -795,10 +898,11 @@ static void punch_on_datagram(okudp_share *s, const uint8_t *d, size_t n) {
       memcpy(&peer.sin_addr.s_addr, body + i, 4);
       peer.sin_port = htons((uint16_t)((body[i + 4] << 8) | body[i + 5]));
       if (!peer.sin_port || !peer.sin_addr.s_addr) continue;
-      punch_targets_add(s, &peer);
+      punch_targets_add(s, &peer, 0);
       if (++np >= 8) break;
     }
-    if (np && s->verbose) logmsg("OKUDP tracker 返回 %zu 个候选对端", np);
+    s->tr_peers = (int)np;
+    if (np) logmsg("tracker 监视: 应答给出 %zu 个对端（优先打洞）", np);
   }
 }
 
@@ -1035,6 +1139,22 @@ int okudp_share_file_count(okudp_share *s) {
   return n;
 }
 
+
+void okudp_share_add_target(okudp_share *s, unsigned ip_host, unsigned short port, int pri) {
+  if (!s || !ip_host || !port) return;
+  struct sockaddr_in a;
+  memset(&a, 0, sizeof(a));
+  a.sin_family = AF_INET;
+  a.sin_addr.s_addr = ip_host;      /* 已是网络序 */
+  a.sin_port = htons(port);
+  pthread_mutex_lock(&s->lock);
+  for (int i = 0; i < s->ntargets; i++)
+    if (s->targets[i].a.sin_addr.s_addr == a.sin_addr.s_addr &&
+        s->targets[i].a.sin_port == a.sin_port) { pthread_mutex_unlock(&s->lock); return; }
+  if (s->ntargets < 32) punch_targets_add_locked(s, &a, pri);
+  pthread_mutex_unlock(&s->lock);
+}
+
 void okudp_share_refresh(okudp_share *s) {
   if (!s) return;
   okudp_scan(s);
@@ -1197,3 +1317,7 @@ int cmd_rendezvous(int argc, char **argv) {
   okudp_rv_close(rv);
   return rc;
 }
+
+int okudp_share_tracker_peers(okudp_share *s) { return s ? s->tr_peers : 0; }
+
+int okudp_share_is_direct(okudp_share *s) { return s ? s->direct_public : 0; }

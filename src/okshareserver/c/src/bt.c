@@ -1024,3 +1024,5 @@ void bt_seeder_close(bt_seeder *s) {
   pthread_mutex_destroy(&s->lock);
   free(s);
 }
+
+void *bt_seeder_dht(bt_seeder *s) { return s ? s->dht : NULL; }

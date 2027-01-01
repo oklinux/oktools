@@ -16,6 +16,9 @@ typedef struct dht_node {
   /* 已通告的 peer（按 info_hash 归集，回答 get_peers 用） */
   struct { uint8_t ih[20]; struct sockaddr_in sa; double seen; } peers[512];
   size_t npeers;
+  /* 谁要：向我做 get_peers 查询的对端 */
+  struct { uint8_t ih[20]; struct sockaddr_in sa; double seen; } want[128];
+  size_t nwant;
 } dht_node;
 
 static const char *BOOTSTRAP[] = {
@@ -113,6 +116,22 @@ static void dht_handle(dht_node *d, const uint8_t *data, size_t n, struct sockad
     } else if (q && !strcmp(q, "get_peers")) {
       size_t ihl = 0;
       const char *ih = bval_str(bval_dict_get(a, "info_hash"), &ihl);
+      /* 先登记“谁要”：查询方源地址就是它的真实地址 */
+      if (ih && ihl == 20) {
+        pthread_mutex_lock(&d->lock);
+        int dup = 0;
+        for (size_t w = 0; w < d->nwant; w++)
+          if (!memcmp(d->want[w].ih, ih, 20) &&
+              d->want[w].sa.sin_addr.s_addr == from->sin_addr.s_addr &&
+              d->want[w].sa.sin_port == from->sin_port) { d->want[w].seen = now_mono(); dup = 1; break; }
+        if (!dup && d->nwant < 128) {
+          memcpy(d->want[d->nwant].ih, ih, 20);
+          d->want[d->nwant].sa = *from;
+          d->want[d->nwant].seen = now_mono();
+          d->nwant++;
+        }
+        pthread_mutex_unlock(&d->lock);
+      }
       buf_t tok; buf_init(&tok);
       uint32_t tv = dht_token(from);
       char tokstr[16];
@@ -300,4 +319,49 @@ void dht_node_stop(void *handle) {
   pthread_join(d->th, NULL);
   pthread_mutex_destroy(&d->lock);
   free(d);
+}
+
+/* 取出本节点缓存里该 info_hash 的对端（"ip:port,..."），供通道路由使用 */
+size_t dht_get_peers(void *handle, const uint8_t ih[20], char *out, size_t outlen) {
+  dht_node *d = handle;
+  if (!d || !out || outlen == 0) return 0;
+  out[0] = 0;
+  size_t used = 0, cnt = 0;
+  pthread_mutex_lock(&d->lock);
+  for (size_t k = 0; k < d->npeers; k++) {
+    if (memcmp(d->peers[k].ih, ih, 20)) continue;
+    char item[32];
+    char ip[20];
+    uint32_t a = d->peers[k].sa.sin_addr.s_addr;
+    snprintf(ip, sizeof(ip), "%u.%u.%u.%u", a & 0xff, (a >> 8) & 0xff, (a >> 16) & 0xff, (a >> 24) & 0xff);
+    int len = snprintf(item, sizeof(item), "%s:%u", ip, ntohs(d->peers[k].sa.sin_port));
+    if (used + (size_t)len + 2 >= outlen) break;
+    if (used) out[used++] = ',';
+    memcpy(out + used, item, (size_t)len);
+    used += (size_t)len; out[used] = 0; cnt++;
+  }
+  pthread_mutex_unlock(&d->lock);
+  return cnt;
+}
+
+/* 取“谁要”列表（按 info_hash） */
+size_t dht_get_wanters(void *handle, const uint8_t ih[20], char *out, size_t outlen) {
+  dht_node *d = handle;
+  if (!d || !out || outlen == 0) return 0;
+  out[0] = 0;
+  size_t used = 0, cnt = 0;
+  pthread_mutex_lock(&d->lock);
+  for (size_t i = 0; i < d->nwant; i++) {
+    if (memcmp(d->want[i].ih, ih, 20)) continue;
+    char item[32];
+    const uint8_t *b4 = (const uint8_t *)&d->want[i].sa.sin_addr.s_addr;
+    int len = snprintf(item, sizeof(item), "%u.%u.%u.%u:%u", b4[0], b4[1], b4[2], b4[3],
+                       ntohs(d->want[i].sa.sin_port));
+    if (used + (size_t)len + 2 >= outlen) break;
+    if (used) out[used++] = ',';
+    memcpy(out + used, item, (size_t)len);
+    used += (size_t)len; out[used] = 0; cnt++;
+  }
+  pthread_mutex_unlock(&d->lock);
+  return cnt;
 }

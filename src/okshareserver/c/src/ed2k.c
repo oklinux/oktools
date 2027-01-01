@@ -416,3 +416,14 @@ void ed2k_pub_close(ed2k_pub *p) {
   free(p->share_dir);
   free(p);
 }
+
+void *ed2k_pub_kad(ed2k_pub *p) { return p ? p->kad : NULL; }
+
+int ed2k_pub_file_at(ed2k_pub *p, size_t i, uint8_t hash[16], uint64_t *size) {
+  if (!p) return -1;
+  int rc = -1;
+  pthread_mutex_lock(&p->lock);
+  if (i < p->nfiles) { memcpy(hash, p->files[i].hash, 16); if (size) *size = p->files[i].size; rc = 0; }
+  pthread_mutex_unlock(&p->lock);
+  return rc;
+}
