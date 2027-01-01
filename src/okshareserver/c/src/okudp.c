@@ -28,7 +28,7 @@
 #define OKUDP_ACK_BYTES (OKUDP_ACK_BITS / 8)
 #define OKUDP_REQ_CHUNK 64
 #define OKUDP_MAX_SESS 64
-#define OKUDP_SESS_TIMEOUT 90.0
+#define OKUDP_SESS_TIMEOUT 25.0
 
 #define OKR_MAGIC "OKR1"
 #define OKR_REGISTER 1
@@ -69,6 +69,10 @@ typedef struct {
   struct { uint32_t blk; double ts; } inflight[OKUDP_WINDOW + 512];
   size_t ninflight;
   double rto, seen, t0;
+  double last_kp;      /* 上次保活探针 */
+  double stall_ts;     /* 上次窗口复位时间（冷却用） */
+  double last_ack;     /* 上次收到 ACK */
+  int repunch_done;    /* 本轮卡顿是否已重打洞 */
   uint64_t pkts, retrans;
   long req_total;
   urun **chunk_runs;
@@ -120,6 +124,7 @@ struct okudp_share {
   okudp_pend pend[32];
   int nstun_idx;
   double stun_deadline;
+  double stun_next;    /* 周期刷新映射 */
   uint8_t stun_tid[12];
   int have_tid;
   int cycle_mapped_ok;
@@ -304,6 +309,10 @@ static okudp_sess *sess_new(okudp_share *s, const struct sockaddr_in *addr, uint
   x->addr = *addr;
   x->sid = sid;
   x->rto = OKUDP_RTO;
+  x->last_kp = 0;
+  x->stall_ts = 0;
+  x->last_ack = now_mono();
+  x->repunch_done = 0;
   x->req_total = -1;
   return x;
 }
@@ -550,6 +559,8 @@ static void on_req(okudp_share *s, okudp_sess *x, const uint8_t *pl, size_t plen
 }
 
 static void on_ack(okudp_sess *x, uint32_t seq, const uint8_t *pl, size_t plen) {
+  x->last_ack = now_mono();
+  x->repunch_done = 0;
   inflight_drop_below(x, seq);
   if (plen >= OKUDP_ACK_BYTES) {
     for (int i = 0; i < OKUDP_ACK_BITS; i++) {
@@ -571,7 +582,7 @@ static void punch_targets_add(okudp_share *s, const struct sockaddr_in *a) {
   double now = now_mono();
   for (int i = 0; i < s->ntargets; i++)
     if (s->targets[i].a.sin_addr.s_addr == a->sin_addr.s_addr &&
-        s->targets[i].a.sin_port == a->sin_port) { s->targets[i].exp = now + 60.0; return; }
+        s->targets[i].a.sin_port == a->sin_port) { s->targets[i].exp = now + 180.0; return; }
   if (s->ntargets == 32) {
     for (int i = 0; i < 31; i++) s->targets[i] = s->targets[i + 1];
     s->ntargets = 31;
@@ -877,7 +888,36 @@ static void *okudp_thread(void *arg) {
     for (int i = 0; i < OKUDP_MAX_SESS; i++) {
       okudp_sess *x = &s->sess[i];
       if (!x->used) continue;
-      if (now - x->seen > OKUDP_SESS_TIMEOUT) { sess_close(s, x, 0); continue; }
+      double idle = now - x->seen;
+      if (idle > OKUDP_SESS_TIMEOUT) { sess_close(s, x, 0); continue; }
+      /* 保活：4 秒无上行发一个打洞探针，维持 NAT 映射（参考 okrp 的空闲 ping） */
+      if (idle > 4.0 && now - x->last_kp >= 4.0) {
+        punch_probe(s, &x->addr);
+        x->last_kp = now;
+      }
+      /* 15 秒无上行：判链路卡顿，连发 3 次重打洞（参考 okrp 的判死重连） */
+      if (idle > 15.0 && !x->repunch_done) {
+        for (int k = 0; k < 3; k++) punch_probe(s, &x->addr);
+        x->repunch_done = 1;
+        if (s->verbose)
+          logmsg("OKUDP 会话 %s:%d 静默 %d 秒，重打洞 3 次", inet_ntoa(x->addr.sin_addr),
+                 ntohs(x->addr.sin_port), (int)idle);
+      }
+      if (idle < 4.0) x->repunch_done = 0;
+      /* 窗口卡死恢复：窗口满且 3 秒无 ACK，回退到最早未确认块；10 秒冷却避免反复重来 */
+      if (x->ninflight >= OKUDP_WINDOW && now - x->last_ack > 3.0 &&
+          now - x->stall_ts > 10.0) {
+        uint32_t oldest = x->inflight[0].blk;
+        for (size_t k = 1; k < x->ninflight; k++)
+          if (x->inflight[k].blk < oldest) oldest = x->inflight[k].blk;
+        x->ninflight = 0;
+        x->cur = oldest;
+        x->stall_ts = now;
+        if (x->rto < 2.0) x->rto *= 2.0;
+        if (s->verbose)
+          logmsg("OKUDP 会话 %s:%d 窗口卡死，回退到块 %u（rto %.1fs）",
+                 inet_ntoa(x->addr.sin_addr), ntohs(x->addr.sin_port), oldest, x->rto);
+      }
       if (x->nruns) sess_pump(s, x, now);
     }
     if (s->punch_enabled) punch_tick(s);
