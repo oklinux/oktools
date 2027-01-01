@@ -21,6 +21,8 @@ cp -a "$CB/README.md" "$WORK/payload/README.md"
 mkdir -p "$WORK/payload/etc"
 cp -a "$PKG/okshareserver.conf" "$WORK/payload/etc/okshareserver.conf"
 cp -a "$PKG/okshareserver.1" "$WORK/payload/etc/okshareserver.1"
+cp -a "$PKG/okshareserver.service" "$WORK/payload/etc/okshareserver.service"
+cp -a "$PKG/okshareserver.init" "$WORK/payload/etc/okshareserver.init"
 
 tar czf "$WORK/payload.tar.gz" -C "$WORK/payload" .
 
@@ -100,10 +102,12 @@ install_svc() {
     cmdline="$BINDIR/okshareserver serve"
     if [ -d /run/systemd/system ]; then
         unit=/etc/systemd/system/okshareserver.service
-        cat > "$unit" <<UNIT
+        if [ -f "$WORK/etc/okshareserver.service" ]; then
+            sed "s#^ExecStart=.*#ExecStart=$cmdline#" "$WORK/etc/okshareserver.service" > "$unit"
+        else
+            cat > "$unit" <<UNIT
 [Unit]
 Description=okshareserver BT/eD2K/KAD long-term seeding service
-Documentation=man:okshareserver(1)
 After=network.target
 
 [Service]
@@ -116,27 +120,30 @@ RestartSec=5
 [Install]
 WantedBy=multi-user.target
 UNIT
+        fi
         systemctl daemon-reload
         systemctl enable okshareserver.service
         [ "$NO_START" = 1 ] || systemctl restart okshareserver.service
     else
         init=/etc/init.d/okshareserver
-        cat > "$init" <<INIT
+        if [ -f "$WORK/etc/okshareserver.init" ]; then
+            sed -e "s#^DAEMON=.*#DAEMON=$BINDIR/okshareserver#" \
+                -e "s#^CONFIG=.*#CONFIG=$CONF#" \
+                "$WORK/etc/okshareserver.init" > "$init"
+        else
+            cat > "$init" <<INIT
 #!/bin/sh
-NAME=okshareserver
 DAEMON=$BINDIR/okshareserver
 CONFIG=$CONF
-LOGFILE=/var/log/\$NAME.log
-[ -r "\$CONFIG" ] && . "\$CONFIG"
-export SHARE_DIR BT_PORT ED2K_PORT KAD_PORT OKUDP_PORT OKUDP_TRACKERS OKUDP_RENDEZVOUS ANNOUNCE BIND_IFACE STUN_SERVER NO_DHT NO_KAD NO_PUNCH NO_UTP OKUDP_NO_PUNCH RESCAN_INTERVAL REANNOUNCE_INTERVAL
 case "\$1" in
-  start) setsid "\$DAEMON" serve >>"\$LOGFILE" 2>&1 & ;;
+  start) setsid "\$DAEMON" serve >>/var/log/okshareserver.log 2>&1 & ;;
   stop) pkill -f "\$DAEMON serve" ;;
   restart) "\$0" stop; sleep 1; "\$0" start ;;
   status) pgrep -f "\$DAEMON serve" >/dev/null && echo running || echo stopped ;;
   *) echo "用法：\$0 {start|stop|restart|status}"; exit 2 ;;
 esac
 INIT
+        fi
         chmod 0755 "$init"
         for lv in 2 3 4 5; do
             [ -e "/etc/rc$lv.d/S99okshareserver" ] || ln -sf "$init" "/etc/rc$lv.d/S99okshareserver"
