@@ -309,7 +309,7 @@ use strict;
 use Getopt::Long;
 
 use vars qw($VERSION);
-$VERSION = '0.03';
+$VERSION = '0.1.0';
 
 # Command-line parameters:
 
