@@ -261,57 +261,70 @@ char *magnet_link(const bval *meta) {
 
 #define ED2K_TSIZE 9728000
 
-int ed2k_hash_file(const char *path, char hash_hex[33], uint64_t *size) {
+int ed2k_hash_file_parts(const char *path, uint8_t hash[16], uint64_t *size,
+                         uint8_t **parts_out, size_t *nparts_out) {
   int fd = open(path, O_RDONLY);
   if (fd < 0) return -1;
   uint64_t total = 0;
-  uint8_t part_hashes[4096][16];
-  size_t nparts = 0;
+  size_t pcap = 64, nparts = 0;
+  uint8_t *part_hashes = xmalloc(pcap * 16);
   uint8_t *block = xmalloc(ED2K_TSIZE);
+  struct stat st;
+  if (fstat(fd, &st) != 0) { close(fd); free(block); free(part_hashes); return -1; }
+  uint64_t fsize = (uint64_t)st.st_size;
+
   while (1) {
     size_t got = 0;
     while (got < ED2K_TSIZE) {
       ssize_t r = read(fd, block + got, ED2K_TSIZE - got);
-      if (r < 0) { close(fd); free(block); return -1; }
+      if (r < 0) { close(fd); free(block); free(part_hashes); return -1; }
       if (r == 0) break;
       got += (size_t)r;
     }
     if (got == 0) break;
     total += got;
-    if (nparts < 4096) md4_buf(block, got, part_hashes[nparts]);
+    if (nparts == pcap) { pcap *= 2; part_hashes = xrealloc(part_hashes, pcap * 16); }
+    md4_buf(block, got, part_hashes + nparts * 16);
     nparts++;
-    /* 文件大小正好是整块整数倍时补一个空块 */
-    struct stat st;
-    if (fstat(fd, &st) == 0 && (uint64_t)st.st_size == total && (uint64_t)st.st_size % ED2K_TSIZE == 0) {
-      uint8_t empty[16];
-      md4_buf("", 0, empty);
-      if (nparts < 4096) memcpy(part_hashes[nparts], empty, 16);
+    /* 文件大小正好是整块整数倍时补一个空块（与 Python 版一致） */
+    if (fsize && fsize == total && fsize % ED2K_TSIZE == 0) {
+      if (nparts == pcap) { pcap *= 2; part_hashes = xrealloc(part_hashes, pcap * 16); }
+      md4_buf("", 0, part_hashes + nparts * 16);
       nparts++;
       break;
     }
   }
   free(block);
   close(fd);
+
   if (nparts == 0) {
-    /* 空文件 */
-    uint8_t empty[16];
-    md4_buf("", 0, empty);
-    hex_encode(empty, 16, hash_hex);
+    md4_buf("", 0, hash);
     if (size) *size = 0;
+    if (parts_out) { *parts_out = NULL; }
+    if (nparts_out) *nparts_out = 0;
+    free(part_hashes);
     return 0;
   }
-  uint8_t out[16];
   if (nparts == 1) {
-    memcpy(out, part_hashes[0], 16);
+    memcpy(hash, part_hashes, 16);
   } else {
     md4_ctx c; md4_init(&c);
-    for (size_t i = 0; i < nparts && i < 4096; i++) md4_update(&c, part_hashes[i], 16);
-    md4_final(&c, out);
+    md4_update(&c, part_hashes, nparts * 16);
+    md4_final(&c, hash);
   }
-  hex_encode(out, 16, hash_hex);
+  if (size) *size = total;
+  if (parts_out) *parts_out = part_hashes;
+  else free(part_hashes);
+  if (nparts_out) *nparts_out = nparts;
+  return 0;
+}
+
+int ed2k_hash_file(const char *path, char hash_hex[33], uint64_t *size) {
+  uint8_t h[16];
+  if (ed2k_hash_file_parts(path, h, size, NULL, NULL) != 0) return -1;
+  hex_encode(h, 16, hash_hex);
   for (int i = 0; hash_hex[i]; i++)
     if (hash_hex[i] >= 'a' && hash_hex[i] <= 'f') hash_hex[i] = (char)(hash_hex[i] - 32);
-  if (size) *size = total;
   return 0;
 }
 

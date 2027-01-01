@@ -24,10 +24,10 @@ make            # 产出 ./okshareserver，仅需 C99、POSIX、pthread、zlib
 | BT tracker 通告（HTTP，compact peer 解析） | 完成 |
 | BT DHT（BEP5：bootstrap、find_node、get_peers、announce_peer、应答） | 主链路完成，未做 IPv6 与 BEP42 |
 | eD2K 共享服务（0xe3 包：HELLO/FILENAME/SETREQ/HASHSET/UPLOAD/QUERY_CHUNKS/SENDINGPART） | 完成，实测数据与文件一致 |
-| KAD（HELLO/FIND_NODE/SEARCH/PUBLISH + 应答、nodes.dat 引导） | 明文主链路完成；混淆（KAD_CRYPT）与 HELLO_RES_ACK 握手验证待补 |
+| KAD（HELLO/FIND_NODE/SEARCH/PUBLISH + 应答、nodes.dat 引导） | 完成：Kad2 混淆（RC4+pad+rsk）、HELLO_RES_ACK 握手验证、就近 16 节点应答、publish_source 发布共享源 |
 | OKUDP 打洞信令（OKR1：REGISTER/LOOKUP/PEER/PUNCH） | 完成 |
-| OKUDP 共享回传（OKU1：HELLO/HASH_REQ/REQ/DATA/DONE） | 完成基础回传；滑动窗口 + 位图 ACK + 重传待补 |
-| μTP 上传（BEP29 SYN/STATE/DATA/FIN） | 骨架完成（握手与 ACK），LEDBAT 拥塞控制与选择性 ACK 待补 |
+| OKUDP 共享回传（OKU1：HELLO/HASH_REQ/REQ/DATA/DONE） | 完成：2048 块滑动窗口、256 字节位图 ACK、0.5s 超时重传、64 会话上限、STUN+tracker 打洞、BT 别名键 |
+| μTP 上传（SYN/STATE/DATA/FIN/RESET） | 完成：可靠字节流（MTU 1300、1MiB 窗口、乱序缓存、累积 ACK、0.5s 重传），复用 BT 会话逻辑发放 piece |
 | 多引擎并存（同一 BT 端口按 infohash 分派会话） | 完成 |
 
 ## 与 Python 版的一致性验证

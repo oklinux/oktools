@@ -13,6 +13,9 @@ typedef struct dht_node {
   /* 已知节点（简化：线性表） */
   struct { uint8_t id[20]; struct sockaddr_in sa; } nodes[256];
   size_t nnodes;
+  /* 已通告的 peer（按 info_hash 归集，回答 get_peers 用） */
+  struct { uint8_t ih[20]; struct sockaddr_in sa; double seen; } peers[512];
+  size_t npeers;
 } dht_node;
 
 static const char *BOOTSTRAP[] = {
@@ -112,7 +115,7 @@ static void dht_handle(dht_node *d, const uint8_t *data, size_t n, struct sockad
       const char *ih = bval_str(bval_dict_get(a, "info_hash"), &ihl);
       buf_t tok; buf_init(&tok);
       uint32_t tv = dht_token(from);
-      char tokstr[8];
+      char tokstr[16];
       snprintf(tokstr, sizeof(tokstr), "%08x", tv);
       buf_addstr(&tok, tokstr);
       bval_dict_set(rep, "token", bval_str_new(tok.p, tok.len));
@@ -131,25 +134,54 @@ static void dht_handle(dht_node *d, const uint8_t *data, size_t n, struct sockad
       pthread_mutex_unlock(&d->lock);
       bval_dict_set(rep, "nodes", bval_str_new(nodes.p, nodes.len));
       buf_free(&nodes);
-      /* 我们做种，所以把这台机器作为 peer 返回 */
+      /* 有对端通告过该 info_hash 就返回 values（6 字节/条），否则回 nodes */
       if (ih && ihl == 20) {
         bval *values = bval_new(B_LIST);
-        uint8_t peer[6];
-        struct sockaddr_in self;
-        socklen_t sl = sizeof(self);
-        if (getsockname(d->fd, (struct sockaddr *)&self, &sl) == 0) {
-          uint32_t ip = from->sin_addr.s_addr; /* 从对端视角看，用报文源地址不准确，退化为 0 */
-          ip = 0;
-          memcpy(peer, &ip, 4);
-          peer[4] = (uint8_t)(d->port >> 8);
-          peer[5] = (uint8_t)(d->port & 0xff);
-          if (ip) bval_list_add(values, bval_str_new(peer, 6));
+        pthread_mutex_lock(&d->lock);
+        size_t found = 0;
+        for (size_t k = 0; k < d->npeers && found < 50; k++) {
+          if (memcmp(d->peers[k].ih, ih, 20)) continue;
+          uint8_t peer[6];
+          memcpy(peer, &d->peers[k].sa.sin_addr.s_addr, 4);
+          peer[4] = (uint8_t)(ntohs(d->peers[k].sa.sin_port) >> 8);
+          peer[5] = (uint8_t)(ntohs(d->peers[k].sa.sin_port) & 0xff);
+          bval_list_add(values, bval_str_new(peer, 6));
+          found++;
         }
+        pthread_mutex_unlock(&d->lock);
         if (values->n) bval_dict_set(rep, "values", values);
         else bval_free(values);
       }
     } else if (q && !strcmp(q, "announce_peer")) {
-      /* 记录即可，应答 id */
+      size_t ihl2 = 0;
+      const char *ih2 = bval_str(bval_dict_get(a, "info_hash"), &ihl2);
+      int okp = 0;
+      long long port = bval_int(bval_dict_get(a, "port"), &okp);
+      int implied = 0;
+      bval *imp = bval_dict_get(a, "implied_port");
+      if (imp) { int ok2 = 0; implied = (int)bval_int(imp, &ok2); }
+      if (implied) port = ntohs(from->sin_port);
+      if (ih2 && ihl2 == 20 && port > 0 && port < 65536) {
+        pthread_mutex_lock(&d->lock);
+        size_t same = 0;
+        for (size_t k = 0; k < d->npeers; k++)
+          if (!memcmp(d->peers[k].ih, ih2, 20) &&
+              d->peers[k].sa.sin_addr.s_addr == from->sin_addr.s_addr &&
+              ntohs(d->peers[k].sa.sin_port) == (int)port) {
+            d->peers[k].seen = now_mono();
+            same = 1;
+            break;
+          }
+        if (!same && d->npeers < 512) {
+          memcpy(d->peers[d->npeers].ih, ih2, 20);
+          d->peers[d->npeers].sa.sin_family = AF_INET;
+          d->peers[d->npeers].sa.sin_addr = from->sin_addr;
+          d->peers[d->npeers].sa.sin_port = htons((uint16_t)port);
+          d->peers[d->npeers].seen = now_mono();
+          d->npeers++;
+        }
+        pthread_mutex_unlock(&d->lock);
+      }
     } else {
       bval_free(rep);
       bval_free(msg);

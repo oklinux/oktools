@@ -107,6 +107,7 @@ void md4_final(md4_ctx *c, uint8_t out[16]);
 void md4_buf(const void *data, size_t n, uint8_t out[16]);
 
 void rc4_crypt(const uint8_t *key, size_t klen, uint8_t *data, size_t n);
+void md5_buf(const void *data, size_t n, uint8_t out[16]);
 
 /* ---------------- bencode ---------------- */
 
@@ -162,6 +163,9 @@ char *magnet_link(const bval *meta);
 
 /* eD2K */
 int ed2k_hash_file(const char *path, char hash_hex[33], uint64_t *size);
+/* 同上，另出分片 MD4 哈希（每片 9728000 字节；parts_out 由调用者 free） */
+int ed2k_hash_file_parts(const char *path, uint8_t hash[16], uint64_t *size,
+                         uint8_t **parts_out, size_t *nparts_out);
 char *ed2k_link(const char *path);
 
 /* ---------------- 网络小工具 ---------------- */
@@ -187,6 +191,11 @@ int bt_seeder_start(bt_seeder *s);
 void bt_seeder_reannounce(bt_seeder *s);
 void bt_seeder_close(bt_seeder *s);
 const char *bt_seeder_name(bt_seeder *s);
+const uint8_t *bt_seeder_infohash(bt_seeder *s);
+/* 做种文件列表（rel 为相对共享根路径），供 OKUDP 别名映射 */
+typedef struct { const char *rel; const char *path; uint64_t size; } bt_disk_file;
+size_t bt_seeder_file_count(bt_seeder *s);
+int bt_seeder_file_at(bt_seeder *s, size_t i, bt_disk_file *out);
 
 typedef struct ed2k_pub ed2k_pub;
 /* 启动 eD2K TCP 共享服务 + KAD 发布；返回 NULL 表示未启用 */
@@ -202,6 +211,11 @@ okudp_share *okudp_share_start(const char *share_dir, int port,
                                const char *rendezvous, const char *trackers,
                                int punch, int verbose);
 void okudp_share_close(okudp_share *s);
+void okudp_share_refresh(okudp_share *s);
+int okudp_share_file_count(okudp_share *s);
+/* BT 文件走 OKUDP 的别名键：sha1("okudp-bt/1:"+infohash+0+rel)[:16] */
+void okudp_share_add_bt_alias(okudp_share *s, const uint8_t infohash[20], const char *rel,
+                              const char *path, uint64_t size);
 
 typedef struct okudp_rv okudp_rv;
 okudp_rv *okudp_rv_start(int port, int ttl, int verbose);
@@ -221,12 +235,20 @@ void kad_publish_all(void *handle);
 void kad_add_file(void *handle, const uint8_t hash[16], uint64_t size, const char *name);
 void kad_node_stop(void *handle);
 
-/* uTP（utp.c）：回调式提供分块 */
-typedef int (*utp_read_cb)(void *ctx, uint64_t off, uint8_t *buf, size_t n);
+/* uTP（utp.c）：可靠字节流，BT 会话直接跑在其上 */
+typedef struct utp_conn utp_conn;
 typedef struct utp_server utp_server;
-utp_server *utp_server_start(int port, int verbose, utp_read_cb cb, void *ctx,
+typedef void (*utp_conn_cb)(utp_conn *c, void *ctx);
+utp_server *utp_server_start(int port, int verbose, utp_conn_cb cb, void *ctx,
                              const uint8_t infohash[20]);
 void utp_server_stop(utp_server *u);
+utp_conn *utp_conn_ref(utp_conn *c);
+void utp_conn_unref(utp_conn *c);
+/* 读至多 n 字节；timeout_ms<=0 用默认 20s。返回实际字节数，0 为超时/关闭 */
+ssize_t utp_conn_read(utp_conn *c, void *buf, size_t n, int timeout_ms);
+ssize_t utp_conn_write(utp_conn *c, const void *buf, size_t n);
+void utp_conn_close(utp_conn *c);
+int utp_conn_peer(utp_conn *c, char *ip, size_t iplen, int *port);
 
 void rv_struct_probe(void);
 #endif /* OKSS_H */

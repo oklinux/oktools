@@ -333,7 +333,13 @@ int ed2k_pub_file_count(ed2k_pub *p) { return p ? (int)p->nfiles : 0; }
 
 void ed2k_pub_refresh(ed2k_pub *p) { if (p) ed2k_scan(p); }
 void ed2k_pub_republish(ed2k_pub *p) {
-  if (p && p->kad) kad_publish_all(p->kad);
+  if (p && p->kad) {
+    pthread_mutex_lock(&p->lock);
+    for (size_t i = 0; i < p->nfiles; i++)
+      kad_add_file(p->kad, p->files[i].hash, p->files[i].size, p->files[i].name);
+    pthread_mutex_unlock(&p->lock);
+    kad_publish_all(p->kad);
+  }
 }
 
 static void *ed_publish_thread(void *arg) {
@@ -369,7 +375,17 @@ ed2k_pub *ed2k_pub_start(const char *share_dir, int tcp_port, int kad_port,
     free(p);
     return NULL;
   }
-  if (use_kad) p->kad = kad_node_start(kad_port, verbose);
+  if (use_kad) {
+    p->kad = kad_node_start(kad_port, verbose);
+    /* 把共享目录里的文件登记进 KAD，供 publish_source 发布 */
+    if (p->kad) {
+      pthread_mutex_lock(&p->lock);
+      for (size_t i = 0; i < p->nfiles; i++)
+        kad_add_file(p->kad, p->files[i].hash, p->files[i].size, p->files[i].name);
+      pthread_mutex_unlock(&p->lock);
+      vlog("KAD 已登记 %zu 个共享文件", p->nfiles);
+    }
+  }
   p->running = 1;
   pthread_create(&p->accept_th, NULL, ed_accept, p);
   pthread_create(&p->pub_th, NULL, ed_publish_thread, p);

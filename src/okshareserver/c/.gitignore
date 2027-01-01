@@ -1,3 +1,5 @@
 *.o
 oksharesserver
 okshareserver
+
+.fuse*

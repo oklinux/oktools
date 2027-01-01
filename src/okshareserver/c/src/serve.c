@@ -121,6 +121,18 @@ static void refresh_torrents(server_t *sv) {
                                   sv->o.bind_iface, sv->o.stun_server,
                                   sv->o.punch, sv->o.verbose);
     if (!s) { logmsg("跳过 BT 种子（无法加载）: %s", path_base(cur.v[j])); continue; }
+    /* 同一 infohash 只保留一个做种会话（多份副本种子会重复监听/重复宣告） */
+    int dup_ih = 0;
+    const uint8_t *nih = bt_seeder_infohash(s);
+    for (size_t k = 0; nih && k < sv->nseeder; k++) {
+      const uint8_t *oih = bt_seeder_infohash(sv->seeders[k]);
+      if (oih && !memcmp(oih, nih, 20)) { dup_ih = 1; break; }
+    }
+    if (dup_ih) {
+      bt_seeder_close(s);
+      logmsg("跳过重复种子（infohash 已做种）: %s", path_base(cur.v[j]));
+      continue;
+    }
     if (bt_seeder_start(s) != 0) {
       logmsg("跳过 BT 种子（文件不完整）: %s", path_base(cur.v[j]));
       bt_seeder_close(s);
@@ -137,6 +149,22 @@ static void refresh_torrents(server_t *sv) {
     logmsg("BT 做种: %s", bt_seeder_name(s) ? bt_seeder_name(s) : path_base(cur.v[j]));
   }
   strvec_free(&cur);
+}
+
+/* 把做种文件映射成 OKUDP 别名键，让 BT 客户端也能从 OKUDP 侧取块 */
+static void sync_bt_aliases(server_t *sv) {
+  if (!sv->okudp) return;
+  for (size_t i = 0; i < sv->nseeder; i++) {
+    bt_seeder *s = sv->seeders[i];
+    const uint8_t *ih = bt_seeder_infohash(s);
+    if (!ih) continue;
+    size_t nf = bt_seeder_file_count(s);
+    for (size_t j = 0; j < nf; j++) {
+      bt_disk_file f;
+      if (bt_seeder_file_at(s, j, &f) != 0) continue;
+      okudp_share_add_bt_alias(sv->okudp, ih, f.rel, f.path, f.size);
+    }
+  }
 }
 
 static void usage_serve(void) {
@@ -223,6 +251,7 @@ int cmd_serve(int argc, char **argv) {
   if (o.okudp_port >= 0)
     sv.okudp = okudp_share_start(o.share_dir, o.okudp_port, o.okudp_rendezvous,
                                  o.okudp_trackers, o.okudp_punch, o.verbose);
+  sync_bt_aliases(&sv);
 
   double last_scan = now_mono(), last_ann = now_mono();
   while (!g_stop) {
@@ -231,6 +260,7 @@ int cmd_serve(int argc, char **argv) {
     if (now - last_scan >= o.rescan_interval) {
       refresh_torrents(&sv);
       if (sv.ed) ed2k_pub_refresh(sv.ed);
+      if (sv.okudp) { okudp_share_refresh(sv.okudp); sync_bt_aliases(&sv); }
       last_scan = now;
     }
     if (now - last_ann >= o.reannounce_interval) {
