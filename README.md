@@ -41,7 +41,7 @@ packaging/
 - 服务型工具：`okwsh`、`okautorun`、`okwebip`、`okshareserver` 安装后自动启用并启动；`okwebip` 的监听端口和后台前缀由 `/etc/okwebip.conf`（`IPR_PORT`、`IPR_ADMIN_PATH`，默认 3099 / address）配置；`okshareserver` 的共享目录和端口由 `/etc/okshareserver.conf` 配置；`okddns-noip6`、`okddns-oray` 只安装 unit / init 脚本，不自动启用：前两者需先配置 `/etc/noip.cnf` 或 `/etc/okddns-oray-<域名>.cnf` 再启用。systemd 单元在 `/usr/lib/systemd/system/`，SysV 脚本在 `/etc/init.d/`（RPM 下 `/etc/rc.d/init.d/`）。
 - 配置文件（`/etc/okautorun`、`/etc/noip.cnf`、`/etc/okwsh/config.json`、`/etc/okwebip.conf`、`/etc/okshareserver.conf`）登记为 conffile（RPM 用 `%config(noreplace)`），升级不覆盖用户修改。
 - 版本号：`okgnb` 1.5.0.c、`okrp` 0.9.42、`okwsh` 0.5.7、`okshareserver` 0.1.23、`okwebview` 0.4.7、`okpkg` 0.1.1，其余无版本字段的工具统一从 0.1.0 起。
-- 已构建好的全架构 deb 直接放在仓库根 `deb/` 目录；`slack/` 放 Slackware 的 txz，由 `okpkg convert` 在 Slackware 上生成；仓库里不堆历史版本（当前这批旧包已清空，需要时重新生成）。
+- 已构建好的全架构 deb 直接放在仓库根 `deb/` 目录，单文件安装包放在仓库根（`okrp`、`okshareserver-install-0.1.23`）；`slack/` 放 Slackware 的 txz，由 `okpkg convert` 在 Slackware 上生成；仓库里不堆历史版本（当前这批旧包已清空，需要时重新生成）。
 
 ## 单文件安装包（okrp 风格）规范
 
@@ -54,7 +54,7 @@ C 实现的工具一律额外产出一个单文件安装包，参照 `okrp`（`o
 - **统一子命令**：`build`（编译+安装+装服务+启动）、`remove`（停服务、删单元、删二进制，保留配置），选项 `--prefix DIR`、`--no-start`、`--purge`（`remove` 时连配置一起删）。
 - **权限分层**：root 装到 `/usr/local`（或 `--prefix`），配置写 `/etc/<工具>.conf`（已存在则保留），man 进 `/usr/share/man/man1`，优先装 systemd 单元，无 systemd 时落 SysV 脚本并建 `/etc/rc2..5.d/S99<工具>` 链接；非 root 装到 `$HOME/.local`，配置与 man 收到 `$PREFIX` 下，不碰 `/etc`、不装服务。
 - **版本一处定义**：脚本头部 `VERSION="<版本>"`，与 `<工具> version` 输出、deb/rpm 版本号一致；同一份源码同时供 deb、rpm、单文件包三处打包，不各写一套。
-- **生成脚本固定位置**：`src/<工具>/packaging/build-install.sh [版本号]`，在仓库根生成安装包；包内布局以 `Makefile` 在顶层能直接 `make` 为准。
+- **生成脚本固定位置**：`src/<工具>/packaging/build-install.sh [版本号]`，在仓库根生成安装包；包内布局以 `Makefile` 在顶层能直接 `make` 为准。`okrp` 是这条规范的样板，历史上用 `src/okrp/pack.py` + `installer.tpl` 生成（含交叉架构与远端编译），产物形态与本节一致，保持原样不强行改写。
 - **验收标准**：`build --prefix <临时目录> --no-start` 能编译通过，`<PREFIX>/bin/<工具> version` 与包内 `VERSION` 一致，实跑一次真实协议交互（如 BT 握手取块、端口监听），再 `remove --purge` 能把安装痕迹清干净。
 
 当前落实：`okrp`（源 `src/okrp/`，成品 `okrp`）、`okshareserver`（源 `src/okshareserver/c/`，成品 `okshareserver-install-0.1.23`，生成脚本 `src/okshareserver/packaging/build-install.sh`）。deb / rpm 与单文件包并存：有包管理的机器走 deb/rpm，裸机或临时机器直接拷单文件包现场编译。
