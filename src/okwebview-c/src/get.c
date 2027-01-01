@@ -183,19 +183,16 @@ int dl_http_run(const dl_opts *o) {
   for (int i = 0; i < nthreads; i++) pthread_create(&th[i], NULL, part_thread, &parts[i]);
   if (total > 0) progress_loop(parts, nthreads, total, t0);
   int failed = 0;
-  for (int i = 0; i < nthreads; i++) { pthread_join(th[i], NULL); failed |= parts[i].failed; }
-  close(fd);
+  long long got = 0;
+  for (int i = 0; i < nthreads; i++) { pthread_join(th[i], NULL); failed |= parts[i].failed; got += parts[i].done; }
   free(parts);
   free(th);
+  close(fd);
   if (failed) {
     logmsg("下载失败: 分片未能全部完成");
     return -1;
   }
-  if (total <= 0) {
-    long long got = 0;
-    for (int i = 0; i < nthreads; i++) got += parts[i].done;
-    total = got;
-  }
+  if (total <= 0) total = got;
   logmsg("下载完成: %s（%s）", name, human_size(total));
   return 0;
 }

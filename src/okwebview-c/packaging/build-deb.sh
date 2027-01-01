@@ -5,18 +5,26 @@ set -e
 REPO=$(cd "$(dirname "$0")/../../.." && pwd)
 cd "$REPO"
 VER=${1:-$(sed -n 's/.*OKWEBVIEW_VERSION "\([0-9.]*\)".*/\1/p' src/okwebview-c/include/ok.h)}
-ARCH=${ARCH:-$(dpkg --print-architecture)}
+# 架构/二进制来源：包里的 ELF 必须是目标机的架构，所以默认取本机 dpkg 架构，
+# 在龙芯上直接 make 出 loong64 包；也可用 BINDIR 指向在目标机编好的二进制。
+ARCH=${ARCH:-$(dpkg --print-architecture 2>/dev/null || echo amd64)}
+BINDIR=${BINDIR:-}
 command -v dpkg-deb >/dev/null || { echo "缺少 dpkg-deb" >&2; exit 1; }
-
-# 先按规范构建（Makefile 已探测 OpenSSL / webkit2gtk）
-make -C src/okwebview-c -j"$(nproc 2>/dev/null || echo 2)" >/dev/null
+if [ -n "$BINDIR" ]; then
+  for f in okwebview okget; do
+    [ -x "$BINDIR/$f" ] || { echo "缺少 $BINDIR/$f" >&2; exit 1; }
+  done
+else
+  make -C src/okwebview-c -j"$(nproc 2>/dev/null || echo 2)" >/dev/null
+  BINDIR=src/okwebview-c
+fi
 
 ROOT=$(mktemp -d)
 chmod 755 "$ROOT"
 trap 'rm -rf "$ROOT"' EXIT
 
-install -Dm755 src/okwebview-c/okwebview              "$ROOT/usr/bin/okwebview"
-install -Dm755 src/okwebview-c/okget                  "$ROOT/usr/bin/okget"
+install -Dm755 "$BINDIR/okwebview"                    "$ROOT/usr/bin/okwebview"
+install -Dm755 "$BINDIR/okget"                        "$ROOT/usr/bin/okget"
 install -Dm644 src/okwebview-c/packaging/okwebview.1 "$ROOT/usr/share/man/man1/okwebview.1"
 install -Dm644 src/okwebview-c/packaging/okget.1     "$ROOT/usr/share/man/man1/okget.1"
 gzip -9n "$ROOT/usr/share/man/man1/okwebview.1" "$ROOT/usr/share/man/man1/okget.1"
