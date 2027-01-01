@@ -603,6 +603,8 @@ static void stun_send(okudp_share *s) {
   pkt[0] = 0x00; pkt[1] = 0x01; pkt[2] = 0x00; pkt[3] = 0x00;
   pkt[4] = 0x21; pkt[5] = 0x12; pkt[6] = 0xA4; pkt[7] = 0x42;
   memcpy(pkt + 8, s->stun_tid, 12);
+  if (s->verbose) logmsg("OKUDP STUN 请求 → %s:%d", inet_ntoa(s->stuns[s->nstun_idx].sin_addr),
+                         ntohs(s->stuns[s->nstun_idx].sin_port));
   udp_send(s, pkt, sizeof(pkt), &s->stuns[s->nstun_idx]);
 }
 
@@ -708,8 +710,14 @@ static void punch_tick(okudp_share *s) {
   }
   int busy = s->have_tid;
   for (int i = 0; i < 32; i++) if (s->pend[i].used) busy = 1;
-  if (!busy && now >= s->rv_next && s->nstun && s->ntr && s->nfiles) {
-    s->rv_next = now + OKUDP_PUNCH_INTERVAL;
+  /* 没有活动会话时，即使有残留 pend 也要按周期刷新映射并重新宣告（防 pend 卡住导致不再通告） */
+  int live = 0;
+  for (int i = 0; i < OKUDP_MAX_SESS; i++) if (s->sess[i].used) live = 1;
+  if (!live) busy = 0;   /* 无活动会话时不让残留 pend 挡住周期 STUN 刷新与通告 */
+  if (!busy && now >= s->stun_next && s->nstun && s->ntr && s->nfiles) {
+    s->stun_next = now + OKUDP_PUNCH_INTERVAL;
+    if (s->has_rv && now >= s->rv_next) s->rv_next = now + OKUDP_RV_INTERVAL;
+    if (s->verbose) logmsg("OKUDP 周期刷新: STUN 探测 → tracker 通告");
     s->nstun_idx = 0;
     s->cycle_mapped_ok = 0;
     stun_send(s);
@@ -748,17 +756,18 @@ static void punch_on_datagram(okudp_share *s, const uint8_t *d, size_t n) {
   if (!p) return;
   if (act == 3) { p->used = 0; return; }
   if (act == 0 && p->kind == 0 && n >= 16) {
+    if (s->verbose) logmsg("OKUDP tracker 通告已登记");
     uint64_t cid = 0;
     for (int i = 0; i < 8; i++) cid = (cid << 8) | d[8 + i];
     struct sockaddr_in taddr = p->addr;
     p->used = 0;
-    /* 对每个共享文件发 announce */
-    pthread_mutex_lock(&s->lock);
+    /* 对每个共享文件发 announce（调用方 okudp_handle 已持 s->lock，这里不能再加锁，否则自锁死） */
     size_t nf = s->nfiles;
     uint8_t keys[32][16];
     size_t take = nf < 32 ? nf : 32;
     for (size_t i = 0; i < take; i++) memcpy(keys[i], s->files[i].key, 16);
-    pthread_mutex_unlock(&s->lock);
+    /* 端口字段必须是 STUN 实测到的公网映射端口；没有映射就不通告，避免通报不可达端口 */
+    if (!s->has_mapped) return;
     for (size_t i = 0; i < take; i++) {
       okudp_pend *a = pend_new(s, 1, &taddr);
       if (!a) break;
@@ -769,7 +778,7 @@ static void punch_on_datagram(okudp_share *s, const uint8_t *d, size_t n) {
       sha1_buf(b.p, b.len, a->ih);
       buf_free(&b);
       a->event = 2;
-      a->port = s->has_mapped ? ntohs(s->mapped.sin_port) : s->port;
+      a->port = ntohs(s->mapped.sin_port);
       pend_send(s, a);
     }
     return;
@@ -1008,6 +1017,7 @@ okudp_share *okudp_share_start(const char *share_dir, int port,
   rand_bytes(s->peer_id + 8, 12);
   s->key = rand32();
   s->rv_next = now_mono() + (s->has_rv ? 0.0 : 1e9);
+  s->stun_next = now_mono();   /* 打洞/宣告计时器：启动即做一次 STUN 刷新 */
 
   pthread_create(&s->th, NULL, okudp_thread, s);
   if (verbose)
