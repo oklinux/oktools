@@ -8,7 +8,10 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -124,11 +127,130 @@ static int bt_meta_from_info(bt_meta *m, const node *info, const char *info_raw,
   return 0;
 }
 
+/* ---------------- BEP 15 UDP tracker ---------------- */
+static void ub32(unsigned char *p, uint32_t v) { p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
+static void ub64(unsigned char *p, uint64_t v) { for (int i = 7; i >= 0; i--) { p[i] = (unsigned char)(v & 0xff); v >>= 8; } }
+static uint32_t gb32(const unsigned char *p) {
+  return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+static uint64_t gb64(const unsigned char *p) {
+  uint64_t v = 0;
+  for (int i = 0; i < 8; i++) v = (v << 8) | p[i];
+  return v;
+}
+
+/* udp://host:port/announce → host/port */
+static int udp_url_split(const char *url, char *host, size_t cap, int *port) {
+  if (strncasecmp(url, "udp://", 6)) return -1;
+  const char *p = url + 6;
+  const char *slash = strchr(p, '/');
+  size_t len = slash ? (size_t)(slash - p) : strlen(p);
+  char auth[300];
+  if (len == 0 || len >= sizeof auth) return -1;
+  memcpy(auth, p, len);
+  auth[len] = 0;
+  char *colon = strrchr(auth, ':');
+  *port = 1337;
+  if (colon) { *port = atoi(colon + 1); *colon = 0; }
+  if (auth[0] == '[') {
+    char *rb = strchr(auth, ']');
+    if (!rb) return -1;
+    *rb = 0;
+    snprintf(host, cap, "%s", auth + 1);
+  } else {
+    snprintf(host, cap, "%s", auth);
+  }
+  return (*port > 0) ? 0 : -1;
+}
+
+static int udp_tracker_conn(const char *host, int port, struct sockaddr_storage *sa, socklen_t *slen) {
+  struct addrinfo hints, *res = NULL;
+  memset(&hints, 0, sizeof hints);
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_DGRAM;
+  char ps[16];
+  snprintf(ps, sizeof ps, "%d", port);
+  if (getaddrinfo(host, ps, &hints, &res) != 0 || !res) return -1;
+  memcpy(sa, res->ai_addr, res->ai_addrlen);
+  *slen = res->ai_addrlen;
+  int fd = socket(res->ai_family, SOCK_DGRAM, 0);
+  freeaddrinfo(res);
+  return fd;
+}
+
+static int udp_roundtrip(int fd, const unsigned char *req, size_t rlen,
+                         unsigned char *resp, size_t rcap) {
+  if (send(fd, req, rlen, 0) != (ssize_t)rlen) return -1;
+  ssize_t n = recv(fd, resp, rcap, 0);
+  return n < 0 ? -1 : (int)n;
+}
+
+/* 交给 UDP tracker 的 announce：connect(16B) → announce(98B)，返回 peer 数 */
+static size_t bt_announce_udp(bt_meta *m, const char *url, const char *peer_id, int port,
+                              bt_peer *out, size_t maxout) {
+  char host[300];
+  int tport = 0;
+  if (udp_url_split(url, host, sizeof host, &tport) != 0) return 0;
+  struct sockaddr_storage sa;
+  socklen_t slen = 0;
+  int fd = udp_tracker_conn(host, tport, &sa, &slen);
+  if (fd < 0) return 0;
+  struct timeval tv = {3, 0};
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+  if (connect(fd, (struct sockaddr *)&sa, slen) != 0) { close(fd); return 0; }
+
+  unsigned char req[128], resp[2048];
+  uint32_t txid = (uint32_t)(getpid() * 2654435761u) ^ (uint32_t)port;
+  memset(req, 0, 16);
+  ub64(req, 0x41727101980ULL);
+  ub32(req + 8, 0);              /* action: connect */
+  ub32(req + 12, txid);
+  int n = udp_roundtrip(fd, req, 16, resp, sizeof resp);
+  if (n < 16 || gb32(resp) != 0 || gb32(resp + 4) != txid) { close(fd); return 0; }
+  uint64_t conn = gb64(resp + 8);
+
+  memset(req, 0, 98);
+  ub64(req, conn);
+  ub32(req + 8, 1);              /* action: announce */
+  ub32(req + 12, txid);
+  memcpy(req + 16, m->infohash, 20);
+  memcpy(req + 36, peer_id, 20);
+  ub64(req + 56, 0);             /* downloaded */
+  ub64(req + 64, (uint64_t)m->total);
+  ub64(req + 72, 0);             /* uploaded */
+  ub32(req + 80, 2);             /* event: started */
+  ub32(req + 84, 0);             /* ip */
+  ub32(req + 88, txid);          /* key */
+  ub32(req + 92, (uint32_t)maxout);
+  req[96] = (unsigned char)((port >> 8) & 0xff);
+  req[97] = (unsigned char)(port & 0xff);
+
+  n = udp_roundtrip(fd, req, 98, resp, sizeof resp);
+  size_t nout = 0;
+  if (n >= 20 && gb32(resp) == 1 && gb32(resp + 4) == txid) {
+    for (int o = 20; o + 6 <= n && nout < maxout; o += 6) {
+      const unsigned char *b = resp + o;
+      snprintf(out[nout].ip, sizeof out[nout].ip, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+      out[nout].port = (b[4] << 8) | b[5];
+      nout++;
+    }
+  }
+  close(fd);
+  return nout;
+}
+
 static size_t bt_announce(bt_meta *m, const char *peer_id, int port,
                           bt_peer *out, size_t maxout, int insecure) {
   size_t nout = 0;
   for (size_t i = 0; i < m->nannounce && nout < maxout; i++) {
     const char *url = m->announce[i];
+    if (!strncasecmp(url, "udp://", 6)) {
+      size_t got = bt_announce_udp(m, url, peer_id, port, out + nout, maxout - nout);
+      if (g_verbose) fprintf(stderr, "  UDP tracker %s 给出 %zu 个对端\n", url, got);
+      nout += got;
+      continue;
+    }
     if (strncasecmp(url, "http", 4)) continue;
     strb q;
     strb_init(&q);
@@ -214,7 +336,7 @@ static bts *bt_handshake(const bt_peer *peer, const unsigned char ih[20],
   (void)allow_tcp;
   bts *s = NULL;
   int only_utp = getenv("OKGET_UTP_ONLY") != NULL;
-  if (!only_utp) s = bts_tcp(peer->ip, peer->port, 8000);
+  if (!only_utp) s = bts_tcp(peer->ip, peer->port, 3000);
   if (!s && use_utp) s = bts_utp(peer->ip, peer->port, ih, 6000);
   if (!s) return NULL;
   unsigned char hs[68];
@@ -612,6 +734,7 @@ int okget_bt(const dl_opts *o) {
     }
   }
   if (o->bt_peer) {
+    size_t start = np;
     char *copy = xstrdup(o->bt_peer);
     char *save = NULL;
     for (char *t = strtok_r(copy, ", ", &save); t && np < 512; t = strtok_r(NULL, ", ", &save)) {
@@ -624,6 +747,14 @@ int okget_bt(const dl_opts *o) {
       }
     }
     free(copy);
+    size_t nm = np - start;
+    if (nm > 64) nm = 64;
+    if (nm && start) {                 /* 手动指定的 peer 优先试 */
+      bt_peer tmp[64];
+      memcpy(tmp, peers + start, nm * sizeof(bt_peer));
+      memmove(peers + nm, peers, start * sizeof(bt_peer));
+      memcpy(peers, tmp, nm * sizeof(bt_peer));
+    }
   }
   fprintf(stderr, "  待尝试 peer %zu 个\n", np);
 
