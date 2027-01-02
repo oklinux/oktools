@@ -3983,7 +3983,7 @@ struct okudp_share {
   uint32_t key;
   int has_mapped;
   struct sockaddr_in mapped;
-  struct { struct sockaddr_in a; double exp; int pri; } targets[32];   /* pri: 0=tracker 1=KAD 2=DHT 3=其它 */
+  struct { struct sockaddr_in a; double exp; int pri; int okudp; double probe_at; } targets[32];   /* pri: 0=tracker 1=KAD 2=DHT 3=其它 */
   int ntargets;
   okudp_pend pend[32];
   int nstun_idx;
@@ -4521,8 +4521,25 @@ static void punch_targets_add(okudp_share *s, const struct sockaddr_in *a, int p
   s->targets[s->ntargets].a = *a;
   s->targets[s->ntargets].exp = now + 60.0;
   s->targets[s->ntargets].pri = pri;
+  s->targets[s->ntargets].okudp = 0;
+  s->targets[s->ntargets].probe_at = now + 3.0;
   s->ntargets++;
   for (int k = 0; k < 3; k++) punch_probe(s, a);
+}
+
+/* 收到某地址的 OKUDP 报文 → 确认它是 OKUDP 节点，才允许高频打洞 */
+static void punch_target_mark_ok(okudp_share *s, const struct sockaddr_in *a) {
+  for (int i = 0; i < s->ntargets; i++)
+    if (s->targets[i].a.sin_addr.s_addr == a->sin_addr.s_addr &&
+        s->targets[i].a.sin_port == a->sin_port) {
+      s->targets[i].okudp = 1;
+      return;
+    }
+  punch_targets_add(s, a, 3);
+  for (int i = 0; i < s->ntargets; i++)
+    if (s->targets[i].a.sin_addr.s_addr == a->sin_addr.s_addr &&
+        s->targets[i].a.sin_port == a->sin_port)
+      s->targets[i].okudp = 1;
 }
 
 static void punch_targets_add_locked(okudp_share *s, const struct sockaddr_in *a, int pri) {
@@ -4539,6 +4556,8 @@ static void punch_targets_add_locked(okudp_share *s, const struct sockaddr_in *a
   }
   s->targets[s->ntargets].a = *a;
   s->targets[s->ntargets].exp = now + 60.0;
+  s->targets[s->ntargets].okudp = 0;
+  s->targets[s->ntargets].probe_at = now + 3.0;
   s->ntargets++;
   for (int k = 0; k < 3; k++) punch_probe(s, a);
 }
@@ -4683,16 +4702,18 @@ static void punch_tick(okudp_share *s) {
   }
   if (now >= s->probe_next) {
     s->probe_next = now + 0.5;
-    const char *pv = getenv("OKSS_PRI_PROBE");
-    if (pv && !strcmp(pv, "0")) {
-      /* 回退模式：单遍按加入顺序探测（旧行为，用于定位问题） */
-      for (int i = 0; i < s->ntargets; i++) punch_probe(s, &s->targets[i].a);
-    } else {
-      for (int pass = 0; pass <= 3; pass++)
-        for (int i = 0; i < s->ntargets; i++)
-          if ((s->targets[i].pri > 3 ? 3 : s->targets[i].pri) == pass)
-            punch_probe(s, &s->targets[i].a);
-    }
+    /* 只有确认过是 OKUDP 节点的才高频打洞；其余只做低频能力探测，不盲目打 */
+    for (int pass = 0; pass <= 3; pass++)
+      for (int i = 0; i < s->ntargets; i++) {
+        int pri = s->targets[i].pri > 3 ? 3 : s->targets[i].pri;
+        if (pri != pass) continue;
+        if (s->targets[i].okudp) {
+          punch_probe(s, &s->targets[i].a);
+        } else if (now >= s->targets[i].probe_at) {
+          punch_probe(s, &s->targets[i].a);
+          s->targets[i].probe_at = now + 3.0;
+        }
+      }
   }
 }
 
@@ -4803,8 +4824,10 @@ static void okudp_handle(okudp_share *s, const uint8_t *data, size_t n,
   if (n >= 4 && !memcmp(data, OKR_MAGIC, 4)) {
     if (n >= 5 && data[4] == OKR_PUNCH) {
       struct sockaddr_in target;
-      if (okr_parse_addr(data + 5, n - 5, &target) == 0)
+      if (okr_parse_addr(data + 5, n - 5, &target) == 0) {
+        punch_target_mark_ok(s, &target);
         for (int i = 0; i < 3; i++) punch_probe(s, &target);
+      }
     }
     return;
   }
@@ -4819,6 +4842,8 @@ static void okudp_handle(okudp_share *s, const uint8_t *data, size_t n,
     return;
   }
   uint8_t typ = data[4];
+  /* 确认对端是 OKUDP 节点：此后对该地址才转为高频打洞 */
+  punch_target_mark_ok(s, from);
   uint32_t sid = rd32le(data + 5);
   uint32_t seq = rd32le(data + 9);
   const uint8_t *pl = data + 13;

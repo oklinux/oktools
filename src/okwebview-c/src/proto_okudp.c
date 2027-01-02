@@ -42,7 +42,7 @@
 #define R_LOOKUP 3
 #define R_PEER 4
 
-typedef struct { struct sockaddr_in a; } upeer;
+typedef struct { struct sockaddr_in a; int okudp; } upeer;
 
 typedef struct {
   uint64_t size;
@@ -263,14 +263,24 @@ int okget_okudp(const dl_opts *o) {
   int add_peer(const struct sockaddr_in *a) {
     if (npeers >= U_MAX_PEERS) return 0;
     for (int i = 0; i < npeers; i++) if (addrs_same(&peers[i].a, a)) return 0;
+    memset(&peers[npeers], 0, sizeof(peers[npeers]));
     peers[npeers++].a = *a;
     return 1;
+  }
+  void mark_ok(const struct sockaddr_in *a) {
+    for (int i = 0; i < npeers; i++)
+      if (addrs_same(&peers[i].a, a)) peers[i].okudp = 1;
+  }
+  int peer_ok(const struct sockaddr_in *a) {
+    for (int i = 0; i < npeers; i++)
+      if (addrs_same(&peers[i].a, a)) return peers[i].okudp;
+    return 0;
   }
 
   /* 阶段 1：握手（HELLO 轮询 + 打洞探针） */
   double deadline = now_mono() + 30.0;
   if (has_rv || punch) deadline = now_mono() + 30.0;
-  double last_hello = 0, last_lookup = 0;
+  double last_hello = 0, last_lookup = 0, last_probe = 0;
   while (now_mono() < deadline) {
     double now = now_mono();
     if (has_rv && now - last_lookup >= 2.0) {
@@ -281,12 +291,17 @@ int okget_okudp(const dl_opts *o) {
       sendto(fd, pkt, 21, 0, (struct sockaddr *)&rva, sizeof(rva));
       last_lookup = now;
     }
+    /* 已确认是 OKUDP 节点的才高频打洞 */
     if (now - last_hello >= 0.25) {
-      for (int i = 0; i < ntargets; i++)
-        usend(fd, U_HELLO, sid, 0, fhash, 16, &targets[i]);
       for (int i = 0; i < npeers; i++)
-        usend(fd, U_HELLO, sid, 0, fhash, 16, &peers[i].a);
+        if (peers[i].okudp) usend(fd, U_HELLO, sid, 0, fhash, 16, &peers[i].a);
       last_hello = now;
+    }
+    /* 未确认的只做低频能力探测，确认后才升级 */
+    if (now - last_probe >= 2.0) {
+      for (int i = 0; i < ntargets; i++)
+        if (!peer_ok(&targets[i])) usend(fd, U_HELLO, sid, 0, fhash, 16, &targets[i]);
+      last_probe = now;
     }
     fd_set rf;
     FD_ZERO(&rf);
@@ -322,7 +337,8 @@ int okget_okudp(const dl_opts *o) {
       uint8_t typ = buf[4];
       uint32_t rsid = rd32(buf + 5), seq = rd32(buf + 9);
       (void)seq;
-      if (typ == U_PUNCH) { add_peer(&from); continue; }
+      if (typ == U_HELLO) { add_peer(&from); mark_ok(&from); continue; }
+      if (typ == U_PUNCH) { add_peer(&from); mark_ok(&from); continue; }
       if (typ == U_ERROR) {
         if (have_meta == 0) fprintf(stderr, "okudp 对端拒绝: %.*s\n", (int)(n - 13), buf + 13);
         continue;
@@ -341,9 +357,12 @@ int okget_okudp(const dl_opts *o) {
         m.name[nl] = 0;
         if (!have_meta) { meta = m; have_meta = 1; }
         else if (m.size != meta.size || m.bs != meta.bs || m.nparts != meta.nparts) continue;
-        if (add_peer(&from) && g_verbose) {
-          char s[64];
-          fprintf(stderr, "  握手成功: %s\n", fmt_addr(&from, s, sizeof(s)));
+        if (add_peer(&from)) {
+          mark_ok(&from);
+          if (g_verbose) {
+            char s[64];
+            fprintf(stderr, "  握手成功: %s\n", fmt_addr(&from, s, sizeof(s)));
+          }
         }
         if (!first_ack) first_ack = now_mono();
       }
