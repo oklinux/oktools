@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
+#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -561,6 +562,73 @@ static int bt_webseed_piece(const bt_meta *m, size_t idx, char *buf, int64_t ple
   return -1;
 }
 
+/* 先确认候选里谁是 OKUDP 节点：只对回了 OKU1 的地址优先走打洞，不对普通 BT peer 盲目打洞 */
+static size_t bt_confirm_okudp(bt_peer *peers, size_t np, int timeout_ms) {
+  int fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd < 0) return 0;
+  struct sockaddr_in me;
+  memset(&me, 0, sizeof(me));
+  me.sin_family = AF_INET;
+  me.sin_addr.s_addr = htonl(INADDR_ANY);
+  if (bind(fd, (struct sockaddr *)&me, sizeof(me)) != 0) { close(fd); return 0; }
+  unsigned char pkt[13];
+  memcpy(pkt, "OKU1", 4);
+  pkt[4] = 1;                     /* U_HELLO */
+  uint32_t sid = (uint32_t)(rand32() | 1);
+  memcpy(pkt + 5, &sid, 4);
+  memset(pkt + 9, 0, 4);
+  size_t sent = np < 200 ? np : 200;
+  for (size_t i = 0; i < sent; i++) {
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = htons((uint16_t)peers[i].port);
+    if (inet_pton(AF_INET, peers[i].ip, &a.sin_addr) != 1) continue;
+    sendto(fd, pkt, 13, 0, (struct sockaddr *)&a, sizeof(a));
+  }
+  bt_peer ok[256];
+  size_t nok = 0;
+  double t0 = now_mono();
+  while (now_mono() - t0 < timeout_ms / 1000.0) {
+    struct timeval tv = {0, 50000};
+    fd_set rf;
+    FD_ZERO(&rf);
+    FD_SET(fd, &rf);
+    if (select(fd + 1, &rf, NULL, NULL, &tv) <= 0) continue;
+    for (;;) {
+      unsigned char buf[2048];
+      struct sockaddr_in from;
+      socklen_t fl = sizeof(from);
+      ssize_t n = recvfrom(fd, buf, sizeof(buf), MSG_DONTWAIT, (struct sockaddr *)&from, &fl);
+      if (n <= 0) break;
+      if (n < 4 || memcmp(buf, "OKU1", 4)) continue;
+      if (nok >= 256) continue;
+      char ip[64];
+      if (!inet_ntop(AF_INET, &from.sin_addr, ip, sizeof(ip))) continue;
+      int dup = 0;
+      for (size_t k = 0; k < nok; k++)
+        if (!strcmp(ok[k].ip, ip) && ok[k].port == (int)ntohs(from.sin_port)) dup = 1;
+      if (dup) continue;
+      snprintf(ok[nok].ip, sizeof(ok[nok].ip), "%s", ip);
+      ok[nok].port = (int)ntohs(from.sin_port);
+      nok++;
+      if (g_verbose) fprintf(stderr, "  OKUDP 节点: %s:%d\n", ip, ok[nok - 1].port);
+    }
+  }
+  close(fd);
+  size_t head = 0;
+  for (size_t k = 0; k < nok; k++)
+    for (size_t i = head; i < np; i++)
+      if (!strcmp(peers[i].ip, ok[k].ip) && peers[i].port == ok[k].port) {
+        bt_peer t = peers[head];
+        peers[head] = peers[i];
+        peers[i] = t;
+        head++;
+        break;
+      }
+  return nok;
+}
+
 int okget_bt(const dl_opts *o) {
   bt_meta m;
   memset(&m, 0, sizeof(m));
@@ -757,6 +825,12 @@ int okget_bt(const dl_opts *o) {
     }
   }
   fprintf(stderr, "  待尝试 peer %zu 个\n", np);
+
+  /* 先确认候选里有没有 OKUDP 节点，确认过的排到最前；确认不到就按原顺序走 */
+  if (o->via_okudp && np > 0) {
+    size_t nok = bt_confirm_okudp(peers, np, 1200);
+    fprintf(stderr, "  OKUDP 节点确认: %zu 个（候选 %zu 个）\n", nok, np);
+  }
 
   size_t remaining = n_pieces - have_n;
   size_t done = have_n;
