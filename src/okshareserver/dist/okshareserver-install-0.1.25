@@ -4683,6 +4683,14 @@ static void punch_tick(okudp_share *s) {
   int live = 0;
   for (int i = 0; i < OKUDP_MAX_SESS; i++) if (s->sess[i].used) live = 1;
   if (!live) busy = 0;   /* 无活动会话时不让残留 pend 挡住周期 STUN 刷新与通告 */
+  if (!busy && now >= s->stun_next && (!s->nstun || !s->ntr || !s->nfiles)) {
+    static double diag_next = 0;
+    if (now >= diag_next) {
+      diag_next = now + 10.0;
+      logmsg("OKUDP 打洞未启动原因: punch=%d stun服务器=%d tracker=%d 文件=%zu busy=%d",
+             s->punch_enabled, s->nstun, s->ntr, s->nfiles, busy);
+    }
+  }
   if (!busy && now >= s->stun_next && s->nstun && s->ntr && s->nfiles) {
     s->stun_next = now + OKUDP_PUNCH_INTERVAL;
     if (s->has_rv && now >= s->rv_next) s->rv_next = now + OKUDP_RV_INTERVAL;
@@ -4793,12 +4801,11 @@ static void punch_on_datagram(okudp_share *s, const uint8_t *d, size_t n) {
 /* ---------------- 信令 ---------------- */
 
 static void rv_register(okudp_share *s) {
-  pthread_mutex_lock(&s->lock);
+  /* 调用方 okudp_thread 维护段已持 s->lock，此处再加锁会自锁死 */
   size_t nf = s->nfiles;
   uint8_t keys[64][16];
   size_t take = nf < 64 ? nf : 64;
   for (size_t i = 0; i < take; i++) memcpy(keys[i], s->files[i].key, 16);
-  pthread_mutex_unlock(&s->lock);
   int n = 0;
   for (size_t i = 0; i < take; i++) {
     buf_t b; buf_init(&b);
@@ -5012,10 +5019,9 @@ okudp_share *okudp_share_start(const char *share_dir, int port,
   s->stun_next = now_mono();   /* 打洞/宣告计时器：启动即做一次 STUN 刷新 */
 
   pthread_create(&s->th, NULL, okudp_thread, s);
-  if (verbose)
-    logmsg("OKUDP 共享已启动: UDP %d，文件 %zu 个，信令 %s，打洞 %s",
-           s->port, s->nfiles, s->has_rv ? "已配置" : "未配置",
-           s->punch_enabled ? "启用" : "关闭");
+  logmsg("OKUDP 共享已启动: UDP %d，文件 %zu 个，信令 %s，打洞 %s，stun=%d tracker=%d",
+         s->port, s->nfiles, s->has_rv ? "已配置" : "未配置",
+         s->punch_enabled ? "启用" : "关闭", s->nstun, s->ntr);
   return s;
 }
 

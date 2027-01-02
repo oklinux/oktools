@@ -31,8 +31,8 @@ tee include/ok.h <<'__OK_EOF__' >/dev/null
 #include <stdint.h>
 #include <stdio.h>
 
-#define OKWEBVIEW_VERSION "0.5.0"
-#define OKGET_VERSION      "0.5.0"
+#define OKWEBVIEW_VERSION "0.5.1"
+#define OKGET_VERSION      "0.5.1"
 
 /* ---------------- 基础工具 ---------------- */
 typedef struct { char *p; size_t len, cap; } strb;
@@ -170,6 +170,7 @@ int dl_http_run(const dl_opts *o);         /* HTTP(S) 分段多线程 */
 int okget_ed2k(const dl_opts *o);
 int okget_bt(const dl_opts *o);
 int okget_okudp(const dl_opts *o);
+extern int g_okufd;   /* 已打通的 okudp socket，数据面复用，保证 NAT 映射不变 */
 
 int is_ed2k(const char *t);
 int is_torrent(const char *t);

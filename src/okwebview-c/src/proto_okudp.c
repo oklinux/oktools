@@ -235,18 +235,25 @@ int okget_okudp(const dl_opts *o) {
     return -1;
   }
 
-  int fd = socket(AF_INET, SOCK_DGRAM, 0);
-  if (fd < 0) { perror("socket"); return -1; }
+  /* 复用确认阶段已经打通的 socket：换 socket 会换 NAT 映射，
+     服务端回的 HELLO_ACK 和数据全被本端 NAT 丢掉 */
+  int own_fd = 0;
+  int fd = g_okufd;
+  if (fd < 0) {
+    fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) { perror("socket"); return -1; }
+    own_fd = 1;
+  }
   int rcvbuf = 4 * 1024 * 1024;
   setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
-  if (o->okudp_bind) {
+  if (o->okudp_bind && own_fd) {
     struct sockaddr_in b;
     if (parse_endpoint(o->okudp_bind, 0, &b) == 0) {
       b.sin_port = htons((uint16_t)(strrchr(o->okudp_bind, ':')
                         ? atoi(strrchr(o->okudp_bind, ':') + 1) : 0));
       if (bind(fd, (struct sockaddr *)&b, sizeof(b)) != 0) {
         fprintf(stderr, "okudp 绑定 %s 失败: %s\n", o->okudp_bind, strerror(errno));
-        close(fd);
+        if (own_fd) close(fd);
         return -1;
       }
     }
@@ -344,6 +351,10 @@ int okget_okudp(const dl_opts *o) {
         continue;
       }
       if (rsid != sid) continue;
+      if (typ == U_HELLO_ACK) {
+        char s64[64];
+        fprintf(stderr, "  收到 HELLO_ACK: %s（%d 字节）\n", fmt_addr(&from, s64, sizeof(s64)), (int)n);
+      }
       if (typ == U_HELLO_ACK && n >= 13 + 18) {
         const uint8_t *pl = buf + 13;
         u_meta m;
@@ -371,7 +382,7 @@ int okget_okudp(const dl_opts *o) {
   }
   if (!npeers) {
     fprintf(stderr, "okudp 握手超时\n");
-    close(fd);
+    if (own_fd) close(fd);
     return -1;
   }
   uint64_t size = meta.size;
@@ -396,10 +407,12 @@ int okget_okudp(const dl_opts *o) {
   }
 
   /* 阶段 2：取分片哈希 */
-  if (!nparts) { fprintf(stderr, "okudp 分片数异常\n"); close(fd); return -1; }
+  if (!nparts) { fprintf(stderr, "okudp 分片数异常\n"); if (own_fd) close(fd); return -1; }
   uint8_t *parts = xcalloc(nparts, 16);
   int *got_chunk = xcalloc((nparts + U_HASH_CHUNK - 1) / U_HASH_CHUNK, sizeof(int));
   size_t nchunks = (nparts + U_HASH_CHUNK - 1) / U_HASH_CHUNK;
+  /* 只有回了哈希块的节点才算“持有该文件”，光回 ACK 不算 */
+  uint8_t *hash_ok = xcalloc((size_t)npeers, 1);
   size_t pending = nchunks;
   double t0 = now_mono(), last_req = 0;
   while (pending && now_mono() - t0 < 60) {
@@ -432,19 +445,38 @@ int okget_okudp(const dl_opts *o) {
           memcpy(parts + st * 16, buf + 13, cnt * 16);
           got_chunk[seq] = 1;
           pending--;
+          for (int i2 = 0; i2 < npeers; i2++)
+            if (addrs_same(&peers[i2].a, &from)) hash_ok[i2] = 1;
         }
       } else if (typ == U_ERROR) {
         for (int i = 0; i < npeers; i++)
           if (addrs_same(&peers[i].a, &from)) { peers[i] = peers[npeers - 1]; npeers--; break; }
-        if (!npeers) { fprintf(stderr, "okudp 所有节点均不可用\n"); free(parts); free(got_chunk); close(fd); return -1; }
+        if (!npeers) { fprintf(stderr, "okudp 所有节点均不可用\n"); free(parts); free(got_chunk); if (own_fd) close(fd); return -1; }
       }
     }
   }
   free(got_chunk);
+  {
+    int nkeep = 0;
+    for (int i = 0; i < npeers; i++) {
+      if (!hash_ok[i]) {
+        if (g_verbose) {
+          char s64[64];
+          fprintf(stderr, "  节点 %s 未回哈希块，剔除\n", fmt_addr(&peers[i].a, s64, sizeof(s64)));
+        }
+        continue;
+      }
+      if (i != nkeep) peers[nkeep] = peers[i];
+      nkeep++;
+    }
+    if (nkeep != npeers) fprintf(stderr, "okudp 持有该文件的节点: %d 个\n", nkeep);
+    npeers = nkeep;
+  }
+  free(hash_ok);
   if (pending) {
     fprintf(stderr, "okudp 获取分片哈希超时\n");
     free(parts);
-    close(fd);
+    if (own_fd) close(fd);
     return -1;
   }
 
@@ -455,7 +487,7 @@ int okget_okudp(const dl_opts *o) {
   int fdout;
   if (o->resume && stat(outpath, &st) == 0 && (uint64_t)st.st_size == size && blocks_per_part) {
     fdout = open(outpath, O_RDWR);
-    if (fdout < 0) { free(parts); free(have); close(fd); return -1; }
+    if (fdout < 0) { free(parts); free(have); if (own_fd) close(fd); return -1; }
     for (uint32_t pi = 0; pi < nparts; pi++) {
       if (verify_part(fdout, size, pi, parts + pi * 16)) {
         uint64_t b0 = (uint64_t)pi * blocks_per_part;
@@ -466,7 +498,7 @@ int okget_okudp(const dl_opts *o) {
     }
   } else {
     fdout = open(outpath, O_RDWR | O_CREAT | O_TRUNC, 0644);
-    if (fdout < 0) { perror(outpath); free(parts); free(have); close(fd); return -1; }
+    if (fdout < 0) { perror(outpath); free(parts); free(have); if (own_fd) close(fd); return -1; }
     if (ftruncate(fdout, (off_t)size) != 0) { /* 稀疏失败不致命 */ }
   }
 
@@ -479,32 +511,58 @@ int okget_okudp(const dl_opts *o) {
   uint64_t recvd_base = recvd;
   uint32_t *assigned_end = xcalloc((size_t)npeers, sizeof(uint32_t));  /* 每节点负责的块区间终点 */
   uint32_t *cursor = xcalloc((size_t)npeers, sizeof(uint32_t));
-  for (int i = 0; i < npeers; i++) assigned_end[i] = 0;
+  uint8_t *alive = xcalloc((size_t)npeers, 1);
+  int nalive = npeers;
+  for (int i = 0; i < npeers; i++) { assigned_end[i] = 0; alive[i] = 1; }
+  if (!npeers) {
+    free(alive); free(assigned_end); free(cursor); free(parts); free(have);
+    if (own_fd) close(fd);
+    fprintf(stderr, "okudp 没有持有该文件的节点\nOKGET-FAIL\n");
+    return -1;
+  }
+  double *peer_last = xcalloc((size_t)npeers, sizeof(double));
+  for (int i = 0; i < npeers; i++) peer_last[i] = now_mono();
 
-  /* 把缺失块平均分配给各节点 */
-  {
+  /* 存活节点平均分摊剩余缺失块：节点掉线后立刻重排，不留空区间 */
+  void recompute(void) {
     uint64_t total_missing = nblocks - recvd;
-    uint64_t per = npeers ? total_missing / (uint64_t)npeers : 0, rem = npeers ? total_missing % (uint64_t)npeers : 0;
+    uint64_t per = nalive ? total_missing / (uint64_t)nalive : 0;
+    uint64_t rem = nalive ? total_missing % (uint64_t)nalive : 0;
     uint64_t b = 0;
+    uint32_t prev = 0;
+    int idx = 0;
     for (int i = 0; i < npeers; i++) {
-      uint64_t quota = per + ((uint64_t)i < rem ? 1 : 0);
+      if (!alive[i]) { assigned_end[i] = 0; cursor[i] = 0; continue; }
+      uint64_t quota = per + ((uint64_t)idx < rem ? 1 : 0);
       uint64_t cnt = 0;
       while (b < nblocks && cnt < quota) {
         if (!have[b]) cnt++;
         b++;
       }
       assigned_end[i] = (uint32_t)b;
-      cursor[i] = (uint32_t)(i ? assigned_end[i - 1] : 0);
+      cursor[i] = prev;
+      prev = assigned_end[i];
+      idx++;
     }
   }
-  double *peer_last = xcalloc((size_t)npeers, sizeof(double));
-  for (int i = 0; i < npeers; i++) peer_last[i] = now_mono();
+  recompute();
 
   while (recvd < nblocks) {
     double now = now_mono();
+    if (nalive > 1) {
+      for (int i = 0; i < npeers; i++) {
+        if (!alive[i] || now - peer_last[i] < 10.0) continue;
+        char s64[64];
+        fprintf(stderr, "  节点 %s 10 秒无数据，剔除后重排\n", fmt_addr(&peers[i].a, s64, sizeof(s64)));
+        alive[i] = 0;
+        nalive--;
+        recompute();
+      }
+    }
     if (now - last_global > 30.0) { fprintf(stderr, "okudp 接收超时（已收 %.1f%%）\n", nblocks ? 100.0 * recvd / nblocks : 0); done_ok = 0; break; }
     if (now - last_ack >= 0.3) {
       for (int i = 0; i < npeers; i++) {
+        if (!alive[i]) continue;
         uint32_t pbase = cursor[i];
         while (pbase < nblocks && have[pbase] && pbase < assigned_end[i]) pbase++;
         uint8_t bm[U_ACK_BYTES];
@@ -519,12 +577,13 @@ int okget_okudp(const dl_opts *o) {
     }
     /* 发送 REQ（未覆盖的块区间） */
     for (int i = 0; i < npeers; i++) {
+      if (!alive[i]) continue;
       uint32_t st = cursor[i], en = assigned_end[i];
       while (st < en && have[st]) st++;
       if (st >= en) continue;
       /* 收集连续缺失区间 */
       uint32_t runs[U_REQ_CHUNK][2];
-      size_t nruns = 0, total_blocks = 0;
+      size_t nruns = 0;
       uint32_t b = st;
       while (b < en && nruns < U_REQ_CHUNK) {
         if (have[b]) { b++; continue; }
@@ -532,14 +591,14 @@ int okget_okudp(const dl_opts *o) {
         while (b < en && !have[b]) b++;
         runs[nruns][0] = s0;
         runs[nruns][1] = b - s0;
-        total_blocks += b - s0;
         nruns++;
-        if (b - s0 >= 1024) break;
       }
       cursor[i] = st;
       if (!nruns) continue;
       uint8_t pl[8 + U_REQ_CHUNK * 8];
-      wr32(pl, (uint32_t)total_blocks);
+      /* 服务端把 total 当作 run 数（need = ceil(total/REQ_CHUNK) 个 chunk），
+         填块数会让它永远等不齐 chunk，一块数据都不发 */
+      wr32(pl, (uint32_t)nruns);
       pl[4] = 0; pl[5] = 0;
       pl[6] = (uint8_t)(nruns & 0xff);
       pl[7] = (uint8_t)(nruns >> 8);
@@ -589,13 +648,14 @@ int okget_okudp(const dl_opts *o) {
         if (recvd < nblocks) continue;
         break;
       } else if (typ == U_ERROR) {
-        if (who >= 0) {
+        if (who >= 0 && alive[who]) {
           char s[64];
           fprintf(stderr, "okudp 节点 %s 错误: %.*s\n", fmt_addr(&from, s, sizeof(s)), (int)(n - 13), buf + 13);
-          for (int k = who; k < npeers - 1; k++) { peers[k] = peers[k + 1]; peer_last[k] = peer_last[k + 1]; assigned_end[k] = assigned_end[k + 1]; cursor[k] = cursor[k + 1]; }
-          npeers--;
+          alive[who] = 0;
+          nalive--;
+          recompute();
         }
-        if (!npeers && recvd < nblocks) { fprintf(stderr, "okudp 所有节点均不可用\n"); done_ok = 0; break; }
+        if (!nalive && recvd < nblocks) { fprintf(stderr, "okudp 所有节点均不可用\n"); done_ok = 0; break; }
       }
     }
     if (!done_ok) break;
@@ -621,11 +681,12 @@ int okget_okudp(const dl_opts *o) {
   }
   for (int i = 0; i < npeers; i++) usend(fd, U_DONE, sid, 0, NULL, 0, &peers[i].a);
   close(fdout);
-  close(fd);
+  if (own_fd) close(fd);
   free(parts);
   free(have);
   free(assigned_end);
   free(cursor);
+  free(alive);
   free(peer_last);
   if (done_ok) {
     fprintf(stderr, "okudp 完成: %s (%llu 字节) 新增 %llu 块\n", outpath,

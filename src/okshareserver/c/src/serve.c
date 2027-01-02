@@ -399,11 +399,15 @@ int cmd_serve(int argc, char **argv) {
     }
   }
 
+  /* 清理阶段兜底：线程 join 卡住时不许把停机拖成 deactivating，
+     8 秒还没收干净就让 SIGALRM 的默认动作把进程收掉 */
+  alarm(8);
   for (size_t i = 0; i < sv.nseeder; i++) bt_seeder_close(sv.seeders[i]);
   free(sv.seeders);
   for (size_t i = 0; i < sv.nseeder; i++) free(sv.seeder_paths[i]);
   free(sv.seeder_paths);
   if (sv.ed) ed2k_pub_close(sv.ed);
   if (sv.okudp) okudp_share_close(sv.okudp);
+  alarm(0);
   return 0;
 }
