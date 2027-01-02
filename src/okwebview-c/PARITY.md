@@ -2,7 +2,7 @@
 
 Python 原版：`oktools/okwebview`，6,460 行单文件，版本 0.4.7。
 C 版：`oktools/src/okwebview-c/`，两个可执行文件 `okwebview`（浏览/交互）与 `okget`（下载）。
-版本号 `0.5.0-c1`。下载部分已从浏览程序里拆出，`okwebview -d`/REPL 的 `d` 改为调用独立 `okget`。
+版本号 `0.5.0-c1`。下载已完全拆到独立程序 `okget`：`okwebview` 不再带 `-d/-o/-t/-u/--retries/-r` 选项，也不再转调 `okget`，REPL 里没有 `d` 命令。
 
 ## 1. 命令行
 
@@ -55,7 +55,7 @@ C 版：`oktools/src/okwebview-c/`，两个可执行文件 `okwebview`（浏览/
 | `q` | q,x | 已实现 |
 | `h`/`?` | h,? | 已实现 |
 
-## 3. okget 下载引擎
+## 3. okget 下载引擎（下载只在这里，okwebview 不含下载入口）
 
 | 协议 | Python | C 版 |
 |---|---|---|

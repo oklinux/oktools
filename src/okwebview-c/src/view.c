@@ -1,4 +1,4 @@
-/* okwebview（C 版）：交互式网页工具；下载能力已拆到 okget，这里只调用其引擎 */
+/* okwebview（C 版）：交互式网页工具；下载已完全交给独立的 okget，本程序不含也不转调下载 */
 #include "ok.h"
 
 #include <ctype.h>
@@ -355,7 +355,6 @@ static void print_help(void) {
 " p k=v   POST\n"
 " k       Cookie\n"
 " w 毫秒  等待\n"
-" d URL [文件] [线程]  下载（转 okget 引擎）\n"
 " b [qt|pyqt|gtk|http]  切换后端\n"
 " q       退出\n");
 }
@@ -381,54 +380,6 @@ static int64_t print_links(view_t *v, int64_t offset) {
   if (next < total) printf("共 %lld 条，输入 l 0 看下一批\n", (long long)total);
   else printf("共 %lld 条，已到末尾\n", (long long)total);
   return next;
-}
-
-/* 下载已拆成独立的 okget 程序：这里直接调它，okwebview 不再含下载代码 */
-static int spawn_okget(const char *url, const char *out, int threads,
-                       int insecure, int retries, int resume, const char *auth) {
-  char tbuf[16], rbuf[16];
-  snprintf(tbuf, sizeof(tbuf), "%d", threads);
-  snprintf(rbuf, sizeof(rbuf), "%d", retries);
-  const char *argv[16];
-  int n = 0;
-  argv[n++] = "okget";
-  if (out && *out) { argv[n++] = "-o"; argv[n++] = out; }
-  if (threads > 0) { argv[n++] = "-t"; argv[n++] = tbuf; }
-  if (insecure) argv[n++] = "-k";
-  if (auth && *auth) { argv[n++] = "-u"; argv[n++] = auth; }
-  if (retries > 0) { argv[n++] = "--retries"; argv[n++] = rbuf; }
-  if (!resume) argv[n++] = "--no-resume";
-  argv[n++] = url;
-  argv[n] = NULL;
-  pid_t pid = fork();
-  if (pid < 0) { perror("fork"); return -1; }
-  if (pid == 0) {
-    /* 先找与本程序同目录的 okget（两个包通常并排装在同一个 bin），再退到 PATH */
-    char path[4200];
-    char self[4096];
-    ssize_t m = readlink("/proc/self/exe", self, sizeof self - 1);
-    if (m > 0) {
-      self[m] = 0;
-      char *sl = strrchr(self, '/');
-      if (sl) {
-        snprintf(path, sizeof path, "%.*s/okget", (int)(sl - self), self);
-        execv(path, (char *const *)argv);
-      }
-    }
-    execvp("okget", (char *const *)argv);
-    fprintf(stderr, "找不到 okget 程序（下载已拆到 okget，请先安装）\n");
-    _exit(127);
-  }
-  int st = 0;
-  if (waitpid(pid, &st, 0) < 0) return -1;
-  return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
-}
-
-static void do_download(view_t *v, char **args, int nargs) {
-  if (nargs < 1) { printf("用法: d URL [文件名]\n"); return; }
-  int th = (nargs >= 3 && atoi(args[2]) > 0) ? atoi(args[2]) : 4;
-  int rc = spawn_okget(args[0], nargs >= 2 ? args[1] : NULL, th, v->insecure, 3, 1, NULL);
-  if (rc != 0) printf("下载失败（okget 退出码 %d）\n", rc);
 }
 
 static void repl(view_t *v, const char *cookie_file, int insecure) {
@@ -468,7 +419,7 @@ static void repl(view_t *v, const char *cookie_file, int insecure) {
     struct { const char *a, *full; } al[] = {
       {"o", "open"}, {"j", "js"}, {"t", "text"}, {"m", "html"}, {"i", "title"},
       {"u", "url"}, {"f", "forms"}, {"e", "forms"}, {"g", "search"}, {"l", "links"},
-      {"v", "fill"}, {"c", "click"}, {"d", "download"}, {"s", "shot"}, {"p", "post"},
+      {"v", "fill"}, {"c", "click"}, {"s", "shot"}, {"p", "post"},
       {"k", "cookies"}, {"w", "wait"}, {"b", "backend"}, {"q", "quit"}, {"x", "quit"},
       {"h", "help"}, {"?", "help"},
     };
@@ -531,8 +482,6 @@ static void repl(view_t *v, const char *cookie_file, int insecure) {
       printf("%s\n", v->vt->shot(v, nargs ? args[0] : "okwebview.png"));
     } else if (!strcmp(full, "post")) {
       v->vt->post(v, nargs, args);
-    } else if (!strcmp(full, "download")) {
-      do_download(v, args, nargs);
     } else if (!strcmp(full, "wait")) {
       printf("%s\n", v->vt->wait(v, nargs ? atoi(args[0]) : 500));
     } else if (!strcmp(full, "cookies")) {
@@ -570,12 +519,6 @@ static void usage_view(void) {
     "  --wait 毫秒        加载后等待\n"
     "  --js 表达式        加载后执行 JS（需 JS 后端）\n"
     "  --shot 文件        加载后截图（需渲染后端）\n"
-    "  -d URL             下载（由 okget 引擎执行）\n"
-    "  -o 文件            下载保存名\n"
-    "  -t N               下载线程数\n"
-    "  -u 用户:密码       HTTP Basic 认证\n"
-    "  -r / --no-resume   断点续传开/关\n"
-    "  --retries N        失败重试次数\n"
     "  --list-backends    显示后端可用性\n"
     "  -v                 详细输出\n"
     "  remove [--purge]   卸载：删除本目录里的 okwebview（--purge 连缓存一起删）\n");
@@ -629,9 +572,8 @@ static int cmd_remove(int argc, char **argv) {
 int main(int argc, char **argv) {
   if (argc > 1 && !strcmp(argv[1], "remove")) return cmd_remove(argc - 1, argv + 1);
   const char *url = NULL, *cookie_file = NULL, *backend = "auto";
-  const char *dl_target = NULL, *dl_output = NULL, *auth = NULL;
   const char *js = NULL, *shot = NULL;
-  int insecure = 0, want_wait = 0, threads = 4, retries = 3, resume = 1;
+  int insecure = 0, want_wait = 0;
   int list_backends = 0;
 
   for (int i = 1; i < argc; i++) {
@@ -642,8 +584,6 @@ int main(int argc, char **argv) {
     } else if (!strcmp(a, "-h") || !strcmp(a, "--help")) { usage_view(); return 0; }
     else if (!strcmp(a, "-v")) g_verbose = 1;
     else if (!strcmp(a, "-k") || !strcmp(a, "--insecure")) insecure = 1;
-    else if (!strcmp(a, "-r")) resume = 1;
-    else if (!strcmp(a, "--no-resume")) resume = 0;
     else if (!strcmp(a, "-g") || !strcmp(a, "--gtk")) backend = "gtk";
     else if (!strcmp(a, "--list-backends")) list_backends = 1;
     else if (!strcmp(a, "-c") && i + 1 < argc) cookie_file = argv[++i];
@@ -651,21 +591,11 @@ int main(int argc, char **argv) {
     else if (!strcmp(a, "--wait") && i + 1 < argc) want_wait = atoi(argv[++i]);
     else if (!strcmp(a, "--js") && i + 1 < argc) js = argv[++i];
     else if (!strcmp(a, "--shot") && i + 1 < argc) shot = argv[++i];
-    else if (!strcmp(a, "-d") && i + 1 < argc) dl_target = argv[++i];
-    else if (!strcmp(a, "-o") && i + 1 < argc) dl_output = argv[++i];
-    else if (!strcmp(a, "-t") && i + 1 < argc) threads = atoi(argv[++i]);
-    else if (!strcmp(a, "-u") && i + 1 < argc) auth = argv[++i];
-    else if (!strcmp(a, "--retries") && i + 1 < argc) retries = atoi(argv[++i]);
     else if (a[0] == '-') { fprintf(stderr, "未知选项: %s\n", a); usage_view(); return 2; }
     else url = a;
   }
 
   if (list_backends) { backend_status(); return 0; }
-
-  if (dl_target) {
-    int rc = spawn_okget(dl_target, dl_output, threads, insecure, retries, resume, auth);
-    return rc == 0 ? 0 : 1;
-  }
 
   const backend_vt *vt = create_backend(backend);
   if (!vt) { printf("后端初始化失败: 不可用 %s\n", backend); return 1; }
