@@ -70,8 +70,7 @@ CPPFLAGS += -Iinclude -D_GNU_SOURCE
 LDFLAGS ?=
 PREFIX  ?= /usr/local
 
-HAVE_OPENSSL := $(shell printf '#include <openssl/ssl.h>\\nint main(void){return 0;}\\n' | \\
-                 $(CC) -x c - -o /dev/null -lssl -lcrypto >/dev/null 2>&1 && echo 1)
+HAVE_OPENSSL := $(shell echo 'int main(){return 0;}' | $(CC) -x c - -include openssl/ssl.h -o /dev/null -lssl -lcrypto >/dev/null 2>&1 && echo 1)
 ifeq ($(HAVE_OPENSSL),1)
 CPPFLAGS += -DHAVE_OPENSSL
 LIBS     = -lssl -lcrypto -lpthread

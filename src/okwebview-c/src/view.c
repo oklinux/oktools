@@ -403,8 +403,19 @@ static int spawn_okget(const char *url, const char *out, int threads,
   pid_t pid = fork();
   if (pid < 0) { perror("fork"); return -1; }
   if (pid == 0) {
+    /* 先找与本程序同目录的 okget（两个包通常并排装在同一个 bin），再退到 PATH */
+    char path[4200];
+    char self[4096];
+    ssize_t m = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (m > 0) {
+      self[m] = 0;
+      char *sl = strrchr(self, '/');
+      if (sl) {
+        snprintf(path, sizeof path, "%.*s/okget", (int)(sl - self), self);
+        execv(path, (char *const *)argv);
+      }
+    }
     execvp("okget", (char *const *)argv);
-    /* 找不到 okget：提示并退出 */
     fprintf(stderr, "找不到 okget 程序（下载已拆到 okget，请先安装）\n");
     _exit(127);
   }
