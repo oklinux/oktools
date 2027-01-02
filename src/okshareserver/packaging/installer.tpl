@@ -4,7 +4,7 @@
 #
 #   ./okshareserver-install-__VERSION__                  编译安装（root 时装配置与服务）后替换自身
 #   ./okshareserver-install-__VERSION__ build [--prefix D] [--no-start]
-#   ./okshareserver-install-__VERSION__ remove [--purge] 卸载（本文件被替换成二进制后不再可用）
+#   ./okshareserver-install-__VERSION__ remove [--purge] 卸载（转交 okshareserver remove，二进制里实现）
 #   ./okshareserver-install-__VERSION__ <其它参数>       先装好并替换自身，再把参数交给 okshareserver
 set -e
 
@@ -86,27 +86,13 @@ install_svc() {
     fi
 }
 
-uninstall() {
-    if [ -d /run/systemd/system ]; then
-        systemctl disable --now okshareserver.service >/dev/null 2>&1 || true
-        rm -f /etc/systemd/system/okshareserver.service
-        systemctl daemon-reload >/dev/null 2>&1 || true
-    else
-        if [ -x /etc/init.d/okshareserver ]; then /etc/init.d/okshareserver stop >/dev/null 2>&1 || true; fi
-        rm -f /etc/init.d/okshareserver
-    fi
-    for lv in 2 3 4 5; do rm -f "/etc/rc$lv.d/S99okshareserver"; done
-    rm -f "$BINDIR/$BIN"
-    if [ "$PURGE" = "1" ]; then
-        rm -f "$CONF" "$MANDIR/okshareserver.1.gz" /usr/share/man/man1/okshareserver.1.gz
-        rm -rf "$PREFIX/share" 2>/dev/null || true
-        rmdir "$PREFIX/etc" "$BINDIR" "$PREFIX" 2>/dev/null || true
-    fi
-    echo "已卸载"
-}
-
+# 卸载逻辑在 C 里（okshareserver remove），脚本只负责转交：这样自替换成二进制后照样能卸
 if [ "$CMD" = "remove" ]; then
-    uninstall
+    if [ -x "$BINDIR/$BIN" ]; then
+        if [ "$PURGE" = "1" ]; then exec "$BINDIR/$BIN" remove --purge; fi
+        exec "$BINDIR/$BIN" remove
+    fi
+    echo "没装：$BINDIR/$BIN 不存在，无需卸载" >&2
     exit 0
 fi
 

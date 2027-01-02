@@ -1,7 +1,8 @@
-/* CLI 入口：version / gen-torrent / gen-ed2k / list / status
+/* CLI 入口：version / serve / remove / gen-torrent / gen-ed2k / list / status
  * serve 与 rendezvous 见 httpshare.c / okudp.c
  */
 #include "okss.h"
+#include <limits.h>
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -11,6 +12,79 @@
 int cmd_serve(int argc, char **argv);
 int cmd_kad_search(int argc, char **argv);
 int cmd_rendezvous(int argc, char **argv);
+
+
+/* 二进制所在目录：装到 $PREFIX/bin 后按 /proc/self/exe 找最准 */
+static void self_dir(char *out, size_t cap) {
+  char p[PATH_MAX];
+  ssize_t n = readlink("/proc/self/exe", p, sizeof p - 1);
+  if (n <= 0) { snprintf(out, cap, "."); return; }
+  p[n] = 0;
+  char *slash = strrchr(p, '/');
+  if (!slash) { snprintf(out, cap, "."); return; }
+  *slash = 0;
+  snprintf(out, cap, "%s", p);
+}
+
+/* remove [--purge]：停服务、删单元与自启链接、删 bin 目录里的二进制；
+ * --purge 再删默认配置与 man。卸载逻辑放在 C 里，自替换成二进制后照样能卸。 */
+static int cmd_remove(int argc, char **argv) {
+  int purge = 0;
+  for (int i = 0; i < argc; i++)
+    if (!strcmp(argv[i], "--purge")) purge = 1;
+
+  if (access("/run/systemd/system", F_OK) == 0) {
+    if (system("systemctl disable --now okshareserver.service >/dev/null 2>&1") != 0) {}
+    if (system("systemctl daemon-reload >/dev/null 2>&1") != 0) {}
+  } else if (access("/etc/init.d/okshareserver", X_OK) == 0) {
+    if (system("/etc/init.d/okshareserver stop >/dev/null 2>&1") != 0) {}
+  }
+
+  const char *files[] = { "/etc/systemd/system/okshareserver.service", "/etc/init.d/okshareserver" };
+  for (size_t i = 0; i < sizeof files / sizeof files[0]; i++)
+    if (access(files[i], F_OK) == 0) unlink(files[i]);
+  for (int lv = 2; lv <= 5; lv++) {
+    char p[128];
+    snprintf(p, sizeof p, "/etc/rc%d.d/S99okshareserver", lv);
+    if (access(p, F_OK) == 0) unlink(p);
+  }
+
+  /* 只删 bin 目录里的二进制：在源码目录里跑 remove 不该动编译产物 */
+  char dir[PATH_MAX], bin[PATH_MAX + 32];
+  self_dir(dir, sizeof dir);
+  const char *base = strrchr(dir, '/');
+  base = base ? base + 1 : dir;
+  int n = 0;
+  if (!strcmp(base, "bin")) {
+    snprintf(bin, sizeof bin, "%s/okshareserver", dir);
+    if (unlink(bin) == 0) n++;
+  } else {
+    fprintf(stderr, "本程序不在 bin 目录（%s），跳过删除二进制\n", dir);
+  }
+
+  if (purge) {
+    const char *confs[] = { "/etc/okshareserver.conf" };
+    for (size_t i = 0; i < sizeof confs / sizeof confs[0]; i++)
+      if (access(confs[i], F_OK) == 0) unlink(confs[i]);
+    if (system("rm -f /usr/share/man/man1/okshareserver.1.gz") != 0) {}
+    /* 非 root 装法：配置和 man 在 <prefix>/etc、<prefix>/share，按 bin 的上一级推 */
+    if (!strcmp(base, "bin")) {
+      char p[PATH_MAX + 64];
+      char up[PATH_MAX];
+      snprintf(up, sizeof up, "%s", dir);
+      char *sl = strrchr(up, '/');
+      if (sl) *sl = 0;
+      snprintf(p, sizeof p, "%s/etc/okshareserver.conf", up);
+      if (access(p, F_OK) == 0) unlink(p);
+      snprintf(p, sizeof p, "%s/share/man/man1/okshareserver.1.gz", up);
+      if (access(p, F_OK) == 0) unlink(p);
+    }
+  }
+
+  printf("已卸载：服务与启动项，二进制 %d 个（%s）%s\n", n, dir,
+         purge ? "，配置与 man 一并删除" : "，配置保留（--purge 可删）");
+  return 0;
+}
 
 static int cmd_version(void) {
   printf("%s\n", OKSS_VERSION);
@@ -179,7 +253,7 @@ int main(int argc, char **argv) {
   mallopt(M_MMAP_THRESHOLD, 256 * 1024);
 #endif
   if (argc < 2) {
-    fprintf(stderr, "用法: okshareserver {version|serve|rendezvous|gen-torrent|gen-ed2k|list|status|kad-search} ...\n");
+    fprintf(stderr, "用法: okshareserver {version|serve|remove [--purge]|rendezvous|gen-torrent|gen-ed2k|list|status|kad-search} ...\n");
     return 2;
   }
   const char *cmd = argv[1];
@@ -191,6 +265,7 @@ int main(int argc, char **argv) {
   if (!strcmp(cmd, "list")) return cmd_list(rest_c, rest_v);
   if (!strcmp(cmd, "status")) return cmd_status(rest_c, rest_v);
   if (!strcmp(cmd, "serve")) return cmd_serve(rest_c, rest_v);
+  if (!strcmp(cmd, "remove")) return cmd_remove(rest_c, rest_v);
   if (!strcmp(cmd, "rendezvous")) return cmd_rendezvous(rest_c, rest_v);
   if (!strcmp(cmd, "kad-search")) return cmd_kad_search(rest_c, rest_v);
   fprintf(stderr, "未知命令: %s\n", cmd);

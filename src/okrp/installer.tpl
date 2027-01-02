@@ -4,7 +4,7 @@
 #
 #   ./okrp-install-__VERSION__                     编译安装（root 时顺便装服务）后替换自身
 #   ./okrp-install-__VERSION__ build [--prefix D] [--no-start]
-#   ./okrp-install-__VERSION__ remove [--purge]    卸载（本文件被替换成二进制后不再可用）
+#   ./okrp-install-__VERSION__ remove [--purge]    卸载（转交 okrpc remove，二进制里实现）
 #   ./okrp-install-__VERSION__ <其它参数>          先装好并替换自身，再把参数交给 okrpc
 set -e
 
@@ -44,21 +44,6 @@ BINDIR="$PREFIX/bin"
 if [ "${OKRP_TRAMPOLINE:-0}" = "1" ]; then
     exec "$BINDIR/$BIN" "$@"
 fi
-
-uninstall() {
-    if [ -d /run/systemd/system ]; then
-        systemctl disable --now okrp.service >/dev/null 2>&1 || true
-        rm -f /etc/systemd/system/okrp.service
-        systemctl daemon-reload >/dev/null 2>&1 || true
-    else
-        if [ -x /etc/init.d/okrp ]; then /etc/init.d/okrp stop >/dev/null 2>&1 || true; fi
-        rm -f /etc/init.d/okrp
-    fi
-    for lv in 2 3 4 5; do rm -f "/etc/rc$lv.d/S99okrp"; done
-    rm -f "$BINDIR/okrpc" "$BINDIR/okrp"
-    if [ "$PURGE" = "1" ]; then rm -rf /etc/okrp "$HOME/.okrp"; fi
-    echo "已卸载"
-}
 
 install_svc() {
     if [ "$(id -u)" != "0" ]; then
@@ -106,8 +91,13 @@ INIT
     fi
 }
 
+# 卸载逻辑在 C 里（okrpc remove），脚本只负责转交：这样自替换成二进制后照样能卸
 if [ "$CMD" = "remove" ]; then
-    uninstall
+    if [ -x "$BINDIR/$BIN" ]; then
+        if [ "$PURGE" = "1" ]; then exec "$BINDIR/$BIN" remove --purge; fi
+        exec "$BINDIR/$BIN" remove
+    fi
+    echo "没装：$BINDIR/$BIN 不存在，无需卸载" >&2
     exit 0
 fi
 

@@ -10,6 +10,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -501,9 +502,37 @@ static int c_mksysd(void)
     return 0;
 }
 
-static int c_remove(void)
+/* 二进制所在目录：自替换后 okrpc 就装在 $PREFIX/bin，按 /proc/self/exe 找最准 */
+static void self_dir(char *out, size_t cap)
 {
+    char p[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", p, sizeof p - 1);
+    if (n <= 0) { snprintf(out, cap, "."); return; }
+    p[n] = 0;
+    char *slash = strrchr(p, '/');
+    if (!slash) { snprintf(out, cap, "."); return; }
+    *slash = 0;
+    snprintf(out, cap, "%s", p);
+}
+
+/* okrpc remove [--purge]
+ * 停服务、删单元与自启链接、删本目录里的 okrpc/okrp；
+ * --purge 再删配置与密钥目录。卸载逻辑放在 C 里，这样自替换成二进制后照样能卸。 */
+static int c_remove(args_t *a)
+{
+    int purge = 0;
+    for (int i = 0; i < a->argc; i++)
+        if (!strcmp(a->argv[i], "--purge")) purge = 1;
+
     c_stop();
+
+    if (access("/run/systemd/system", F_OK) == 0) {
+        if (system("systemctl disable --now okrp.service >/dev/null 2>&1") != 0) {}
+        if (system("systemctl daemon-reload >/dev/null 2>&1") != 0) {}
+    } else if (access("/etc/init.d/okrp", X_OK) == 0) {
+        if (system("/etc/init.d/okrp stop >/dev/null 2>&1") != 0) {}
+    }
+
     const char *files[] = { "/etc/systemd/system/okrp.service", "/etc/init.d/okrp" };
     for (size_t i = 0; i < sizeof files / sizeof files[0]; i++)
         if (access(files[i], F_OK) == 0) unlink(files[i]);
@@ -512,8 +541,34 @@ static int c_remove(void)
         snprintf(p, sizeof p, "/etc/rc%d.d/S99okrp", lv);
         if (access(p, F_OK) == 0) unlink(p);
     }
-    if (access("/run/systemd/system", F_OK) == 0) { if (system("systemctl daemon-reload") != 0) {} }
-    printf("已卸载服务\n");
+
+    /* 只删 bin 目录里的二进制：在源码目录里跑 remove 不该动编译产物和脚本 */
+    char dir[PATH_MAX], bin[PATH_MAX + 32];
+    self_dir(dir, sizeof dir);
+    const char *base = strrchr(dir, '/');
+    base = base ? base + 1 : dir;
+    int n = 0;
+    if (!strcmp(base, "bin")) {
+        snprintf(bin, sizeof bin, "%s/okrpc", dir);
+        if (unlink(bin) == 0) n++;
+        snprintf(bin, sizeof bin, "%s/okrp", dir);
+        if (unlink(bin) == 0) n++;
+    } else {
+        fprintf(stderr, "本程序不在 bin 目录（%s），跳过删除二进制\n", dir);
+    }
+
+    if (purge) {
+        if (system("rm -rf /etc/okrp") != 0) {}
+        const char *home = getenv("HOME");
+        if (home && home[0]) {
+            char p[PATH_MAX + 32];
+            snprintf(p, sizeof p, "rm -rf '%s/.okrp'", home);
+            if (system(p) != 0) {}
+        }
+    }
+
+    printf("已卸载：服务与启动项，二进制 %d 个（%s）%s\n", n, dir,
+           purge ? "，配置与密钥一并删除" : "，配置与密钥保留（--purge 可删）");
     return 0;
 }
 
@@ -547,6 +602,7 @@ static void cli_usage(void)
     printf("  okrpc start [--link FILE]   后台启动（自带守护化）\n"
            "  okrpc startsys              前台运行（给 systemd / init 用）\n"
            "  okrpc stop | restart | status\n"
+           "  okrpc remove [--purge]      停服务、删单元与二进制（--purge 连配置密钥一起删）\n"
            "  okrpc key | selftest | conn\n"
            "  okrpc srv start --lport N [--bind IP] | srv stop | srv stat\n"
            "  okrpc cli start [HOST PORT] --cport N --sport M | cli stop | cli stat\n"
@@ -630,7 +686,7 @@ int ok_cli_main(int argc, char **argv)
     if (!strcmp(sub, "shutdown")) return c_stop();
     if (!strcmp(sub, "mux")) return c_mux(&a);
     if (!strcmp(sub, "mksysd")) return c_mksysd();
-    if (!strcmp(sub, "remove")) return c_remove();
+    if (!strcmp(sub, "remove")) return c_remove(&a);
     if (strchr(sub, '.')) return c_generic(rc_argc, rc_argv);
 
     for (size_t i = 0; i < sizeof NSMAP / sizeof NSMAP[0]; i++)
