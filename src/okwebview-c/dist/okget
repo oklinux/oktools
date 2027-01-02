@@ -2259,6 +2259,83 @@ static int udp_roundtrip(int fd, const unsigned char *req, size_t rlen,
 }
 
 /* 交给 UDP tracker 的 announce：connect(16B) → announce(98B)，返回 peer 数 */
+/* ---- okudp 本体 socket：STUN 拿真实映射端口，announce 与打洞都用这一个 ---- */
+static int g_okufd = -1;
+static int g_okport = 0;
+
+static int bt_stun_parse(const unsigned char *d, size_t n, struct sockaddr_in *out) {
+  if (n < 20) return -1;
+  size_t i = 20;
+  while (i + 4 <= n) {
+    unsigned t = ((unsigned)d[i] << 8) | d[i + 1];
+    unsigned l = ((unsigned)d[i + 2] << 8) | d[i + 3];
+    if (t == 0x0020 && l >= 8 && i + 12 <= n) {
+      out->sin_family = AF_INET;
+      out->sin_port = htons((unsigned short)((((unsigned)d[i + 6] << 8) | d[i + 7]) ^ 0x2112));
+      out->sin_addr.s_addr = htonl((((unsigned)(d[i + 8] ^ 0x21)) << 24) |
+                                   (((unsigned)(d[i + 9] ^ 0x12)) << 16) |
+                                   (((unsigned)(d[i + 10] ^ 0xA4)) << 8) |
+                                   ((unsigned)(d[i + 11] ^ 0x42)));
+      return 0;
+    }
+    i += 4 + ((l + 3) & ~3u);
+  }
+  return -1;
+}
+
+static int bt_okudp_open(void) {
+  int fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd < 0) return -1;
+  struct sockaddr_in me;
+  memset(&me, 0, sizeof(me));
+  me.sin_family = AF_INET;
+  me.sin_addr.s_addr = htonl(INADDR_ANY);
+  if (bind(fd, (struct sockaddr *)&me, sizeof(me)) != 0) { close(fd); return -1; }
+  g_okufd = fd;
+  g_okport = 0;
+  char host[256];
+  snprintf(host, sizeof(host), "%s", getenv("OKUDP_STUN") ? getenv("OKUDP_STUN")
+                                                        : "stun.l.google.com:19302");
+  int sp = 19302;
+  char *c = strrchr(host, ':');
+  if (c) { sp = atoi(c + 1); *c = 0; }
+  struct sockaddr_in sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sin_family = AF_INET;
+  sa.sin_port = htons((uint16_t)sp);
+  if (inet_pton(AF_INET, host, &sa.sin_addr) == 1) {
+    unsigned char req[20];
+    req[0] = 0; req[1] = 1; req[2] = 0; req[3] = 0;
+    req[4] = 0x21; req[5] = 0x12; req[6] = 0xA4; req[7] = 0x42;
+    uint32_t r = rand32();
+    memcpy(req + 8, &r, 4);
+    memset(req + 12, 0x5a, 8);
+    sendto(fd, req, 20, 0, (struct sockaddr *)&sa, sizeof(sa));
+    struct timeval tv = {2, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    unsigned char buf[1024];
+    for (int k = 0; k < 2; k++) {
+      ssize_t n = recv(fd, buf, sizeof(buf), 0);
+      if (n <= 20) break;
+      struct sockaddr_in mp;
+      if (bt_stun_parse(buf, (size_t)n, &mp) == 0) { g_okport = ntohs(mp.sin_port); break; }
+    }
+  }
+  int fl = fcntl(fd, F_GETFL, 0);
+  fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+  if (g_verbose) {
+    char ip[64] = "?";
+    if (g_okport) {
+      /* 记录映射端口即可，IP 由 tracker 侧看源地址 */
+      fprintf(stderr, "  okudp 本地端口映射: %d（announce 用这个端口）\n", g_okport);
+      (void)ip;
+    } else {
+      fprintf(stderr, "  okudp STUN 未拿到映射，announce 退回 6881\n");
+    }
+  }
+  return fd;
+}
+
 static size_t bt_announce_udp(bt_meta *m, const char *url, const char *peer_id, int port,
                               bt_peer *out, size_t maxout) {
   char host[300];
@@ -2634,15 +2711,86 @@ static int bt_webseed_piece(const bt_meta *m, size_t idx, char *buf, int64_t ple
   return -1;
 }
 
-/* 先确认候选里谁是 OKUDP 节点：只对回了 OKU1 的地址优先走打洞，不对普通 BT peer 盲目打洞 */
-static size_t bt_confirm_okudp(bt_peer *peers, size_t np, int timeout_ms) {
+/* 与服务端一致的 okudp 文件 key：sha1("okudp-bt/1:" + infohash20 + 0x00 + rel) 前 16 字节 */
+static void bt_okudp_key(const bt_meta *m, unsigned char out[16]) {
+  const char *rel = (m->nfiles == 1 && m->files && m->files[0].rel) ? m->files[0].rel
+                    : (m->name ? m->name : "");
+  size_t rl = strlen(rel);
+  size_t tl = 10 + 20 + 1 + rl;
+  unsigned char *b = xcalloc(tl, 1);
+  memcpy(b, "okudp-bt/1:", 10);
+  memcpy(b + 10, m->infohash, 20);
+  memcpy(b + 31, rel, rl);
+  unsigned char full[20];
+  sha1_buf(b, tl, full);
+  free(b);
+  memcpy(out, full, 16);
+}
+
+/* 向打洞信令查同一文件的 OKUDP 节点 */
+static size_t bt_rv_lookup(const char *rv_spec, const unsigned char key[16],
+                           bt_peer *out, size_t max, int timeout_ms) {
+  char host[256];
+  int port = 4666;
+  snprintf(host, sizeof(host), "%s", rv_spec);
+  char *c = strrchr(host, ':');
+  if (c) { port = atoi(c + 1); *c = 0; }
+  struct sockaddr_in sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sin_family = AF_INET;
+  sa.sin_port = htons((uint16_t)port);
+  if (inet_pton(AF_INET, host, &sa.sin_addr) != 1) return 0;
   int fd = socket(AF_INET, SOCK_DGRAM, 0);
   if (fd < 0) return 0;
-  struct sockaddr_in me;
-  memset(&me, 0, sizeof(me));
-  me.sin_family = AF_INET;
-  me.sin_addr.s_addr = htonl(INADDR_ANY);
-  if (bind(fd, (struct sockaddr *)&me, sizeof(me)) != 0) { close(fd); return 0; }
+  unsigned char q[21];
+  memcpy(q, "OKR1", 4);
+  q[4] = 3;                       /* R_LOOKUP */
+  memcpy(q + 5, key, 16);
+  sendto(fd, q, 21, 0, (struct sockaddr *)&sa, sizeof(sa));
+  size_t nout = 0;
+  double t0 = now_mono();
+  while (now_mono() - t0 < timeout_ms / 1000.0) {
+    struct timeval tv = {0, 50000};
+    fd_set rf;
+    FD_ZERO(&rf);
+    FD_SET(fd, &rf);
+    if (select(fd + 1, &rf, NULL, NULL, &tv) <= 0) continue;
+    for (;;) {
+      unsigned char buf[2048];
+      ssize_t n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+      if (n <= 0) break;
+      if (n < 22 || memcmp(buf, "OKR1", 4) || buf[4] != 4) continue;
+      size_t cnt = (unsigned char)buf[21];
+      size_t off = 22;
+      for (size_t i = 0; i < cnt && off + 6 <= (size_t)n && nout < max; i++, off += 6) {
+        char ip[64];
+        snprintf(ip, sizeof(ip), "%u.%u.%u.%u", buf[off], buf[off + 1], buf[off + 2], buf[off + 3]);
+        int p = (buf[off + 4] << 8) | buf[off + 5];
+        if (!p) continue;
+        snprintf(out[nout].ip, sizeof(out[nout].ip), "%s", ip);
+        out[nout].port = p;
+        nout++;
+      }
+    }
+  }
+  close(fd);
+  return nout;
+}
+
+/* 先确认候选里谁是 OKUDP 节点：只对回了 OKU1 的地址优先走打洞，不对普通 BT peer 盲目打洞 */
+static size_t bt_confirm_okudp(bt_peer *peers, size_t np, int timeout_ms) {
+  int own = 0;
+  int fd = g_okufd;
+  if (fd < 0) {
+    fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return 0;
+    struct sockaddr_in me;
+    memset(&me, 0, sizeof(me));
+    me.sin_family = AF_INET;
+    me.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(fd, (struct sockaddr *)&me, sizeof(me)) != 0) { close(fd); return 0; }
+    own = 1;
+  }
   unsigned char pkt[13];
   memcpy(pkt, "OKU1", 4);
   pkt[4] = 1;                     /* U_HELLO */
@@ -2687,7 +2835,7 @@ static size_t bt_confirm_okudp(bt_peer *peers, size_t np, int timeout_ms) {
       if (g_verbose) fprintf(stderr, "  OKUDP 节点: %s:%d\n", ip, ok[nok - 1].port);
     }
   }
-  close(fd);
+  if (own) close(fd);
   size_t head = 0;
   for (size_t k = 0; k < nok; k++)
     for (size_t i = head; i < np; i++)
@@ -2758,7 +2906,9 @@ int okget_bt(const dl_opts *o) {
     char peer_id[24];
     snprintf(peer_id, sizeof(peer_id), "-OK0001-%012d", (int)(rand32() % 1000000000));
     bt_peer peers[256];
-    size_t np = bt_announce(&m, peer_id, 6881, peers, 256, o->insecure);
+    if (o->via_okudp && g_okufd < 0) bt_okudp_open();
+    size_t np = bt_announce(&m, peer_id, (o->via_okudp && g_okport) ? g_okport : 6881,
+                            peers, 256, o->insecure);
     fprintf(stderr, "  磁力链接：tracker 给出 peer %zu 个\n", np);
     if (use_dht) {
       dht_cli *dc = dht_start(ih, 0, g_verbose);
@@ -2853,8 +3003,28 @@ int okget_bt(const dl_opts *o) {
   char peer_id[24];
   snprintf(peer_id, sizeof(peer_id), "-OK0001-%012d", (int)(rand32() % 1000000000));
   bt_peer peers[512];
-  size_t np = bt_announce(&m, peer_id, 6881, peers, 256, o->insecure);
+  if (o->via_okudp && g_okufd < 0) bt_okudp_open();
+  size_t np = bt_announce(&m, peer_id, (o->via_okudp && g_okport) ? g_okport : 6881,
+                          peers, 256, o->insecure);
   fprintf(stderr, "  tracker peer %zu 个\n", np);
+
+  /* okudp 专用通告：infohash=sha1("okudp/1:"+文件key)、端口=STUN 映射端口，
+     与服务端 okudp 通告同一个 infohash，才能在同一批 tracker 上相遇 */
+  if (o->via_okudp && g_okport) {
+    unsigned char key[16];
+    bt_okudp_key(&m, key);
+    unsigned char *bb = xcalloc(8 + 16, 1);
+    memcpy(bb, "okudp/1:", 8);
+    memcpy(bb + 8, key, 16);
+    unsigned char oih[20];
+    sha1_buf(bb, 24, oih);
+    free(bb);
+    bt_meta m2 = m;
+    memcpy(m2.infohash, oih, 20);
+    size_t n2 = bt_announce(&m2, peer_id, g_okport, peers + np, 512 - np, o->insecure);
+    if (n2) fprintf(stderr, "  okudp 通告: 拿到 %zu 个 OKUDP 候选（端口 %d）\n", n2, g_okport);
+    np += n2;
+  }
 
   lsd_sock *lsd = lsd_start(m.infohash, 6881, g_verbose);
   if (lsd) {
@@ -2898,8 +3068,18 @@ int okget_bt(const dl_opts *o) {
   }
   fprintf(stderr, "  待尝试 peer %zu 个\n", np);
 
-  /* 先确认候选里有没有 OKUDP 节点，确认过的排到最前；确认不到就按原顺序走 */
+  /* 先确认候选里有没有 OKUDP 节点：先问信令，再对候选逐个探测，确认的排到最前 */
   if (o->via_okudp && np > 0) {
+    const char *rv = o->okudp_rv ? o->okudp_rv : getenv("OKUDP_RENDEZVOUS");
+    if (rv && *rv && np < 500) {
+      unsigned char key[16];
+      bt_okudp_key(&m, key);
+      size_t nr = bt_rv_lookup(rv, key, peers + np, 512 - np, 900);
+      if (nr) {
+        fprintf(stderr, "  信令候选: %zu 个（key %02x%02x%02x%02x）\n", nr, key[0], key[1], key[2], key[3]);
+        np += nr;
+      }
+    }
     size_t nok = bt_confirm_okudp(peers, np, 1200);
     fprintf(stderr, "  OKUDP 节点确认: %zu 个（候选 %zu 个）\n", nok, np);
   }
