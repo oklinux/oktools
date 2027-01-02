@@ -1701,8 +1701,8 @@ int okget_okudp(const dl_opts *o) {
   }
 
   /* 阶段 1：握手（HELLO 轮询 + 打洞探针） */
-  double deadline = now_mono() + 15.0;
-  if (has_rv || punch) deadline = now_mono() + 8.0;
+  double deadline = now_mono() + 30.0;
+  if (has_rv || punch) deadline = now_mono() + 30.0;
   double last_hello = 0, last_lookup = 0;
   while (now_mono() < deadline) {
     double now = now_mono();
@@ -1714,12 +1714,11 @@ int okget_okudp(const dl_opts *o) {
       sendto(fd, pkt, 21, 0, (struct sockaddr *)&rva, sizeof(rva));
       last_lookup = now;
     }
-    if (now - last_hello >= 0.5) {
-      for (int i = 0; i < ntargets; i++) {
-        int known = 0;
-        for (int j = 0; j < npeers; j++) if (addrs_same(&peers[j].a, &targets[i])) known = 1;
-        if (!known) usend(fd, U_HELLO, sid, 0, fhash, 16, &targets[i]);
-      }
+    if (now - last_hello >= 0.25) {
+      for (int i = 0; i < ntargets; i++)
+        usend(fd, U_HELLO, sid, 0, fhash, 16, &targets[i]);
+      for (int i = 0; i < npeers; i++)
+        usend(fd, U_HELLO, sid, 0, fhash, 16, &peers[i].a);
       last_hello = now;
     }
     fd_set rf;
@@ -1782,7 +1781,7 @@ int okget_okudp(const dl_opts *o) {
         if (!first_ack) first_ack = now_mono();
       }
     }
-    if (ntargets && npeers > 0 && first_ack && now_mono() - first_ack > 1.0) break;
+    if (ntargets && npeers > 0 && first_ack && now_mono() - first_ack > 3.0) break;
   }
   if (!npeers) {
     fprintf(stderr, "okudp 握手超时\n");

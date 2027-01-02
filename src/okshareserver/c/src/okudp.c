@@ -819,7 +819,7 @@ static void punch_tick(okudp_share *s) {
     i++;
   }
   if (now >= s->probe_next) {
-    s->probe_next = now + 5.0;
+    s->probe_next = now + 0.5;
     const char *pv = getenv("OKSS_PRI_PROBE");
     if (pv && !strcmp(pv, "0")) {
       /* 回退模式：单遍按加入顺序探测（旧行为，用于定位问题） */
@@ -1237,7 +1237,7 @@ static void rv_handle(okudp_rv *rv, const uint8_t *data, size_t n,
     buf_addc(&trig, OKR_PUNCH);
     okr_pack_addr(&trig, &addr);
     for (size_t i = 0; i < np; i++)
-      for (int k = 0; k < 2; k++)
+      for (int k = 0; k < 8; k++)
         sendto(rv->fd, trig.p, trig.len, 0, (const struct sockaddr *)&peers[i], sizeof(peers[i]));
     buf_free(&trig);
     if (rv->verbose)
