@@ -1,5 +1,4 @@
 *.o
 __pycache__/
 okrpc
-dist/
 hosts.json

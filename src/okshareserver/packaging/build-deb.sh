@@ -4,20 +4,20 @@
 set -e
 REPO=$(cd "$(dirname "$0")/../../.." && pwd)
 cd "$REPO"
-CBIN=src/okshareserver/c/okshareserver
-make -s -C src/okshareserver/c >/dev/null
-VER=${1:-$($CBIN version)}
-ARCH=${ARCH:-$(dpkg --print-architecture 2>/dev/null || uname -m)}
+VER=${1:-$(sed -n 's/.*OKSS_VERSION "\([0-9.]*\)".*/\1/p' src/okshareserver/c/include/okss.h)}
+ARCH=all
 command -v dpkg-deb >/dev/null || { echo "缺少 dpkg-deb" >&2; exit 1; }
+
+# 先生成单文件安装器（内嵌 heredoc 明文源码、现场编译、自替换自身）
+python3 src/okshareserver/packaging/pack.py
+INSTALLER=src/okshareserver/dist/okshareserver-install-$VER
+[ -x "$INSTALLER" ] || { echo "缺少 $INSTALLER" >&2; exit 1; }
 
 ROOT=$(mktemp -d)
 chmod 755 "$ROOT"
 trap 'rm -rf "$ROOT"' EXIT
 
-install -Dm755 "$CBIN" "$ROOT/usr/bin/okshareserver"
-install -Dm600 src/okshareserver/packaging/okshareserver.conf "$ROOT/etc/okshareserver.conf"
-install -Dm644 src/okshareserver/packaging/okshareserver.service "$ROOT/usr/lib/systemd/system/okshareserver.service"
-install -Dm755 src/okshareserver/packaging/okshareserver.init "$ROOT/etc/init.d/okshareserver"
+install -Dm755 "$INSTALLER" "$ROOT/usr/bin/okshareserver"
 install -Dm644 src/okshareserver/packaging/okshareserver.1 "$ROOT/usr/share/man/man1/okshareserver.1"
 gzip -9n "$ROOT/usr/share/man/man1/okshareserver.1"
 install -Dm644 src/okshareserver/c/README.md "$ROOT/usr/share/doc/okshareserver/README.md"
@@ -33,12 +33,12 @@ Maintainer: oklinux <oklinux@users.noreply.github.com>
 Installed-Size: $(du -sk "$ROOT" | cut -f1)
 Section: admin
 Priority: optional
-Depends: libc6 (>= 2.28), zlib1g
+Depends: bash, gcc | cc, make, libc6-dev, zlib1g-dev
 Homepage: https://github.com/oklinux/oktools
-Description: BT/eD2K/KAD long-term seeding server
-  扫描共享目录，长时间做种 BT 种子，通过 DHT/LSD/UDP tracker 通告，
-  并以 eD2K TCP 回传服务和 eMule KAD 发布本地文件。
-  支持 systemd 与 SysV 启动方式，可生成 BT 种子和电驴链接。
+Description: BT/eD2K/KAD long-term seeding server (C, single-file installer)
+ /usr/bin/okshareserver 是单文件安装器，内嵌全部 C 源码；首次运行时在目标机现场
+ 编译，装好配置、手册与启动脚本，编好后用二进制替换自身，之后直接以原生二进制
+ 运行。包内没有任何机器码，因此是 all。
 CONTROL
 
 cat > "$ROOT/DEBIAN/postinst" <<'POSTINST'
@@ -47,12 +47,7 @@ set -e
 if [ "$1" = "configure" ]; then
   mkdir -p /Home/upload
   chmod 755 /Home/upload
-  if [ -d /run/systemd/system ]; then
-    systemctl daemon-reload || true
-    systemctl enable okshareserver.service || true
-  elif command -v update-rc.d >/dev/null 2>&1; then
-    update-rc.d okshareserver defaults >/dev/null || true
-  fi
+  echo "首次运行 /usr/bin/okshareserver build 现场编译并装服务，或直接运行以自替换"
 fi
 exit 0
 POSTINST
@@ -61,9 +56,9 @@ cat > "$ROOT/DEBIAN/prerm" <<'PRERM'
 #!/bin/sh
 set -e
 if [ -d /run/systemd/system ]; then
-  systemctl stop okshareserver.service || true
+  systemctl stop okshareserver.service 2>/dev/null || true
 elif [ -x /etc/init.d/okshareserver ]; then
-  /etc/init.d/okshareserver stop || true
+  /etc/init.d/okshareserver stop 2>/dev/null || true
 fi
 exit 0
 PRERM
@@ -84,7 +79,6 @@ exit 0
 POSTRM
 
 chmod 755 "$ROOT/DEBIAN/postinst" "$ROOT/DEBIAN/prerm" "$ROOT/DEBIAN/postrm"
-echo "/etc/okshareserver.conf" > "$ROOT/DEBIAN/conffiles"
 
 mkdir -p deb
 OUT="deb/okshareserver_${VER}_${ARCH}.deb"
