@@ -566,10 +566,57 @@ static void usage_view(void) {
     "  -r / --no-resume   断点续传开/关\n"
     "  --retries N        失败重试次数\n"
     "  --list-backends    显示后端可用性\n"
-    "  -v                 详细输出\n");
+    "  -v                 详细输出\n"
+    "  remove [--purge]   卸载：删除本目录里的 okwebview（--purge 连缓存一起删）\n");
+}
+
+
+/* 卸载：删本目录里的 okwebview（只在目录名是 bin 时动手，免得在源码目录误删）。
+ * --purge 顺带清 ~/.okwebview。卸载逻辑放在二进制里，自替换成 ELF 后照样能卸。 */
+static void self_dir(char *out, size_t cap) {
+  char p[4096];
+  ssize_t n = readlink("/proc/self/exe", p, sizeof p - 1);
+  if (n <= 0) { snprintf(out, cap, "."); return; }
+  p[n] = 0;
+  char *slash = strrchr(p, '/');
+  if (!slash) { snprintf(out, cap, "."); return; }
+  *slash = 0;
+  snprintf(out, cap, "%s", p);
+}
+
+static int cmd_remove(int argc, char **argv) {
+  int purge = 0;
+  for (int i = 0; i < argc; i++)
+    if (!strcmp(argv[i], "--purge")) purge = 1;
+
+  char dir[4096], bin[4200];
+  self_dir(dir, sizeof dir);
+  const char *base = strrchr(dir, '/');
+  base = base ? base + 1 : dir;
+  int n = 0;
+  if (!strcmp(base, "bin")) {
+    snprintf(bin, sizeof bin, "%s/okwebview", dir);
+    if (unlink(bin) == 0) n++;
+  } else {
+    fprintf(stderr, "本程序不在 bin 目录（%s），跳过删除二进制\n", dir);
+  }
+
+  if (purge) {
+    const char *home = getenv("HOME");
+    if (home && home[0]) {
+      char p[4200];
+      snprintf(p, sizeof p, "rm -rf '%s/.okwebview'", home);
+      if (system(p) != 0) {}
+    }
+  }
+
+  printf("已卸载：二进制 %d 个（%s）%s\n", n, dir,
+         purge ? "，缓存一并删除" : "，缓存保留（--purge 可删）");
+  return 0;
 }
 
 int main(int argc, char **argv) {
+  if (argc > 1 && !strcmp(argv[1], "remove")) return cmd_remove(argc - 1, argv + 1);
   const char *url = NULL, *cookie_file = NULL, *backend = "auto";
   const char *dl_target = NULL, *dl_output = NULL, *auth = NULL;
   const char *js = NULL, *shot = NULL;
