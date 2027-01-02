@@ -69,9 +69,9 @@ LimitNOFILE=65535
 [Install]
 WantedBy=multi-user.target
 UNIT
-        systemctl daemon-reload
-        systemctl enable okrp.service
-        [ "$NO_START" = "1" ] || systemctl restart okrp.service
+        systemctl daemon-reload || true
+        systemctl enable okrp.service || true
+        [ "$NO_START" = "1" ] || systemctl restart okrp.service || true
     else
         init=/etc/init.d/okrp
         cat > "$init" <<INIT

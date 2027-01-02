@@ -70,9 +70,9 @@ install_svc() {
     if [ -d /run/systemd/system ]; then
         unit=/etc/systemd/system/okshareserver.service
         sed "s#^ExecStart=.*#ExecStart=$cmdline#" "$WORK/etc/okshareserver.service" > "$unit"
-        systemctl daemon-reload
-        systemctl enable okshareserver.service
-        [ "$NO_START" = "1" ] || systemctl restart okshareserver.service
+        systemctl daemon-reload || true
+        systemctl enable okshareserver.service || true
+        [ "$NO_START" = "1" ] || systemctl restart okshareserver.service || true
     else
         init=/etc/init.d/okshareserver
         sed -e "s#^DAEMON=.*#DAEMON=$BINDIR/okshareserver#" \
