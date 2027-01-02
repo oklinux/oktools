@@ -19,7 +19,7 @@
 #define OKUDP_ERROR 9
 #define OKUDP_PUNCH 10
 
-#define OKUDP_BLOCK 1024
+#define OKUDP_BLOCK 1024   /* 实测：8192 因 IP 分片丢包反而更慢，1400 在低上行节点上也看不出收益，瓶颈在节点带宽 */
 #define OKUDP_WINDOW 2048
 #define OKUDP_BURST 32
 #define OKUDP_RETX_BURST 64

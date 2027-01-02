@@ -30,7 +30,7 @@
 #define U_ERROR 9
 #define U_PUNCH 10
 
-#define U_BLOCK 1024
+#define U_BLOCK 1024   /* 仅本地默认值，实际块长以服务端 HELLO_ACK 通告为准 */
 #define U_HASH_CHUNK 64
 #define U_ACK_BITS 2048
 #define U_ACK_BYTES (U_ACK_BITS / 8)

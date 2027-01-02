@@ -6,8 +6,8 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#define OKWEBVIEW_VERSION "0.5.1"
-#define OKGET_VERSION      "0.5.1"
+#define OKWEBVIEW_VERSION "0.5.4"
+#define OKGET_VERSION      "0.5.4"
 
 /* ---------------- 基础工具 ---------------- */
 typedef struct { char *p; size_t len, cap; } strb;

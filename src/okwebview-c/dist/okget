@@ -31,8 +31,8 @@ tee include/ok.h <<'__OK_EOF__' >/dev/null
 #include <stdint.h>
 #include <stdio.h>
 
-#define OKWEBVIEW_VERSION "0.5.1"
-#define OKGET_VERSION      "0.5.1"
+#define OKWEBVIEW_VERSION "0.5.4"
+#define OKGET_VERSION      "0.5.4"
 
 /* ---------------- 基础工具 ---------------- */
 typedef struct { char *p; size_t len, cap; } strb;
@@ -1464,7 +1464,7 @@ tee src/proto_okudp.c <<'__OK_EOF__' >/dev/null
 #define U_ERROR 9
 #define U_PUNCH 10
 
-#define U_BLOCK 1024
+#define U_BLOCK 1024   /* 仅本地默认值，实际块长以服务端 HELLO_ACK 通告为准 */
 #define U_HASH_CHUNK 64
 #define U_ACK_BITS 2048
 #define U_ACK_BYTES (U_ACK_BITS / 8)
